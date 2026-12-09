@@ -4,6 +4,9 @@ A small Windows app for opening [Claude Code](https://claude.com/claude-code) in
 It lists your project folders; open one and Claude Code runs in a tab inside the launcher.
 Tabs can be split into side-by-side or stacked panes, one Claude session per pane.
 
+The window is laid out like an IDE: an activity bar on the left picks what the side bar shows (Projects,
+Open sessions or Settings), sessions open as tabs in the editor area, and a status bar runs along the bottom.
+
 ## Requirements
 
 - Windows 10 or 11
@@ -43,15 +46,29 @@ phasing out VBScript.
 
 ## Using it
 
-- **Root folders...**: every subfolder of a root folder is listed as a project.
-- **Add project...**: pin a single folder.
-- **Remove** hides a project from the list. You can bring hidden projects back under **Root folders...**.
-- **Enter** opens the selected project in a new tab.
-- **Ctrl+Enter** (or **Open side by side**) opens the selected projects together in one split tab.
-- Each pane's header has buttons to split right or split down, and a **...** menu to pop the pane out into its own tab or move it into another tab.
-- The 5 most recently opened projects are listed first.
+The activity bar on the far left switches the side bar between three views. Clicking the view that's already
+showing hides the side bar; **Ctrl+B** does the same. Drag the side bar's right edge to resize it.
 
-Options at the bottom of the window:
+- **Projects**: your project list, with a search box. The buttons in its header are:
+  - **+** pins a single folder.
+  - The **folder** button opens **Root folders**. Every subfolder of a root folder is listed as a project, and hidden projects can be brought back from there.
+  - The **refresh** button rescans the root folders.
+  - The **...** menu has the other actions, such as **Remove from list**, which hides a project.
+- **Open sessions**: every open session, grouped by tab. Click one to go to it, or right-click it for the pane menu. The icon shows how many sessions are open.
+- **Settings**: the options below, each with a short description.
+
+In the Projects view:
+
+- **Enter** (or **Open**) opens the selected project in a new tab.
+- **Ctrl+Enter** (or **Open side by side**) opens the selected projects together in one split tab.
+- The 5 most recently opened projects are listed first. A green dot marks a project with an open session.
+
+The first tab, **Welcome**, has links for getting started, your recent projects and a list of keyboard shortcuts.
+Each pane's header has buttons to split right or split down, and a **...** menu to pop the pane out into its own tab or move it into another tab.
+
+The status bar shows the number of open sessions and which session options are on. Click either one to open the matching view.
+
+Options in the Settings view:
 
 | Option | What it does |
 |---|---|
@@ -92,15 +109,24 @@ These work even while you're typing in a session:
 |---|---|
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+PgDn / Ctrl+PgUp | Next / previous tab |
-| Ctrl+1 ... Ctrl+8 | Go to that tab (Ctrl+1 is Projects) |
+| Ctrl+1 ... Ctrl+8 | Go to that tab (Ctrl+1 is Welcome) |
 | Ctrl+9 | Go to the last tab |
 | Ctrl+Arrow keys | Move between panes of a split tab |
+
+These work while the launcher itself has focus (not inside a session):
+
+| Keys | Action |
+|---|---|
+| Ctrl+B | Show or hide the side bar |
+| Ctrl+Shift+E | Show the Projects view |
+| Ctrl+T | Open a project in a new tab |
+| Ctrl+W | Close the active pane |
 
 ## Files it creates
 
 | Path | Contents |
 |---|---|
-| `%APPDATA%\AgentTabs\config.json` | Settings: root folders, pinned and hidden projects, options, window position, open tabs |
+| `%APPDATA%\AgentTabs\config.json` | Settings: root folders, pinned and hidden projects, options, window position, side bar, open tabs |
 | `%LOCALAPPDATA%\AgentTabs\error.log` | Details of any error that stopped the launcher from starting |
 | `%LOCALAPPDATA%\AgentTabs\types\` | Cached compiled helpers, so the launcher starts faster (safe to delete) |
 | `%LOCALAPPDATA%\AgentTabs\AgentTabs.ps1` | The script copied out of the exe |

@@ -261,25 +261,29 @@ using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 public static class Palette {
-    // "Midnight Blue": deep navy surfaces, bright blue accent
-    public static readonly Color Bg           = Color.FromArgb(15, 20, 30);
-    public static readonly Color Surface      = Color.FromArgb(22, 28, 42);
-    public static readonly Color Raised       = Color.FromArgb(30, 38, 56);
-    public static readonly Color Hover        = Color.FromArgb(40, 50, 72);
-    public static readonly Color Border       = Color.FromArgb(42, 52, 73);
-    public static readonly Color Text         = Color.FromArgb(230, 234, 242);
-    public static readonly Color Muted        = Color.FromArgb(139, 149, 168);
-    public static readonly Color Faint        = Color.FromArgb(92, 103, 125);
-    public static readonly Color Accent       = Color.FromArgb(76, 141, 255);
-    public static readonly Color AccentHover  = Color.FromArgb(109, 163, 255);
-    public static readonly Color AccentDown   = Color.FromArgb(54, 116, 224);
-    public static readonly Color Running      = Color.FromArgb(61, 214, 140);
-    public static readonly Color Selection    = Color.FromArgb(29, 50, 90);
-    public static readonly Color ActiveHeader = Color.FromArgb(25, 39, 68);
-    public static readonly Color ActiveRim    = Color.FromArgb(78, 124, 210);
-    public static readonly Color TabHover     = Color.FromArgb(26, 33, 49);
-    public static readonly Color StripBg      = Color.FromArgb(11, 15, 23);
-    public static readonly Color SelectionDim = Color.FromArgb(30, 38, 56);
+    // IDE "Dark Modern": neutral greys, blue accent, blue status bar
+    public static readonly Color Bg           = Color.FromArgb(31, 31, 31);    // editor area, welcome page, dialogs
+    public static readonly Color Surface      = Color.FromArgb(24, 24, 24);    // activity bar, side bar, tab bar, pane headers
+    public static readonly Color Raised       = Color.FromArgb(49, 49, 49);    // inputs, secondary buttons
+    public static readonly Color Hover        = Color.FromArgb(42, 45, 46);    // list row hover
+    public static readonly Color Border       = Color.FromArgb(43, 43, 43);
+    public static readonly Color InputBorder  = Color.FromArgb(60, 60, 60);
+    public static readonly Color Text         = Color.FromArgb(204, 204, 204);
+    public static readonly Color TextBright   = Color.FromArgb(240, 240, 240);
+    public static readonly Color Muted        = Color.FromArgb(157, 157, 157);
+    public static readonly Color Faint        = Color.FromArgb(110, 110, 110);
+    public static readonly Color Accent       = Color.FromArgb(0, 120, 212);
+    public static readonly Color AccentHover  = Color.FromArgb(2, 110, 193);
+    public static readonly Color AccentDown   = Color.FromArgb(0, 95, 170);
+    public static readonly Color Link         = Color.FromArgb(77, 170, 252);
+    public static readonly Color Running      = Color.FromArgb(137, 209, 133);
+    public static readonly Color Selection    = Color.FromArgb(4, 57, 94);
+    public static readonly Color SelectionDim = Color.FromArgb(55, 55, 61);
+    public static readonly Color ActiveHeader = Color.FromArgb(31, 31, 31);
+    public static readonly Color ActiveRim    = Color.FromArgb(0, 120, 212);
+    public static readonly Color TabHover     = Color.FromArgb(31, 31, 31);
+    public static readonly Color StripBg      = Color.FromArgb(24, 24, 24);
+    public static readonly Color StatusBar    = Color.FromArgb(0, 122, 204);
     public static readonly Color Danger       = Color.FromArgb(220, 64, 72);
 }
 
@@ -307,6 +311,10 @@ public static class UiNative {
     }
 
     public static void SetCueBanner(IntPtr hwnd, string text) { SendMessage(hwnd, 0x1501, new IntPtr(1), text); }   // EM_SETCUEBANNER
+
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr hwnd, string app, string idList);
+    // Dark scroll bars (Win10 1809+); ignored where the theme doesn't exist.
+    public static void DarkScrollBars(IntPtr hwnd) { try { SetWindowTheme(hwnd, "DarkMode_Explorer", null); } catch (Exception) { } }
 }
 
 public class WindowEventArgs : EventArgs {
@@ -430,7 +438,7 @@ public class KeyWatcher : IDisposable {
     }
 }
 
-public enum Glyph { Close, Add, SplitRight, SplitDown, Chevron, More, Search, Home }
+public enum Glyph { Close, Add, SplitRight, SplitDown, Chevron, More, Search, Home, Files, Terminal, Gear, Refresh, Folder }
 
 public static class Glyphs {
     public static GraphicsPath Round(Rectangle r, int radius, bool bottomCorners) {
@@ -496,9 +504,60 @@ public static class Glyphs {
                             for (int j = 0; j < 2; j++)
                                 using (var sq = Round(new Rectangle(x - 7 + i * 8, y - 7 + j * 8, 6, 6), 2, true)) g.FillPath(b, sq);
                     break;
+                default:
+                    DrawIcon(g, glyph, r, c);
+                    break;
             }
         }
         g.SmoothingMode = old;
+    }
+
+    // Line icons that scale with the box: about 14px in a header button, 24px in the activity bar.
+    static void DrawIcon(Graphics g, Glyph glyph, Rectangle r, Color c) {
+        float S = Math.Max(8, Math.Min(r.Width, r.Height) - 10);
+        float ox = r.X + (r.Width - S) / 2f, oy = r.Y + (r.Height - S) / 2f;
+        float cx = ox + S / 2f, cy = oy + S / 2f;
+        Func<float, float, PointF> P = (u, v) => new PointF(ox + u * S, oy + v * S);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var pen = new Pen(c, Math.Max(1.2f, S / 13f)))
+        using (var b = new SolidBrush(c)) {
+            pen.LineJoin = LineJoin.Round; pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
+            switch (glyph) {
+                case Glyph.Files:   // two pages, the front one with a folded corner
+                    g.DrawPolygon(pen, new[] { P(.30f, .20f), P(.66f, .20f), P(.88f, .42f), P(.88f, 1f), P(.30f, 1f) });
+                    g.DrawLines(pen, new[] { P(.66f, .20f), P(.66f, .42f), P(.88f, .42f) });
+                    g.DrawLines(pen, new[] { P(.12f, .82f), P(.12f, 0f), P(.56f, 0f) });
+                    break;
+                case Glyph.Terminal:   // window with a prompt
+                    using (var path = Round(Rectangle.Round(new RectangleF(ox, oy + S * .08f, S, S * .84f)), (int)Math.Max(2, S / 8), true))
+                        g.DrawPath(pen, path);
+                    g.DrawLines(pen, new[] { P(.20f, .36f), P(.38f, .52f), P(.20f, .68f) });
+                    g.DrawLine(pen, P(.46f, .68f), P(.74f, .68f));
+                    break;
+                case Glyph.Gear:
+                    using (var tp = new Pen(c, S / 7f))
+                        for (int k = 0; k < 8; k++) {
+                            double a = k * Math.PI / 4;
+                            float ca = (float)Math.Cos(a), sa = (float)Math.Sin(a);
+                            g.DrawLine(tp, cx + ca * S * .30f, cy + sa * S * .30f, cx + ca * S * .48f, cy + sa * S * .48f);
+                        }
+                    g.DrawEllipse(pen, cx - S * .32f, cy - S * .32f, S * .64f, S * .64f);
+                    g.DrawEllipse(pen, cx - S * .12f, cy - S * .12f, S * .24f, S * .24f);
+                    break;
+                case Glyph.Refresh: {   // clockwise arc with an arrowhead at its upper-right end
+                    float R = S * .4f;
+                    g.DrawArc(pen, cx - R, cy - R, 2 * R, 2 * R, 30, 300);
+                    double th = 330 * Math.PI / 180;
+                    var p = new PointF(cx + (float)Math.Cos(th) * R, cy + (float)Math.Sin(th) * R);
+                    float dx = (float)-Math.Sin(th), dy = (float)Math.Cos(th), nx = -dy, ny = dx, h = S * .17f;
+                    g.FillPolygon(b, new[] { new PointF(p.X + dx * h, p.Y + dy * h), new PointF(p.X + nx * h, p.Y + ny * h), new PointF(p.X - nx * h, p.Y - ny * h) });
+                    break;
+                }
+                case Glyph.Folder:
+                    g.DrawPolygon(pen, new[] { P(0f, .14f), P(.38f, .14f), P(.50f, .28f), P(1f, .28f), P(1f, .88f), P(0f, .88f) });
+                    break;
+            }
+        }
     }
 
     // Project badges: a rounded square in a colour picked from the name, with the name's first letter.
@@ -541,59 +600,6 @@ public static class Glyphs {
         return bmp;
     }
 
-    // "Glass" backdrop: a dark navy gradient lit by two soft glows (blue top-right, violet bottom-left).
-    public static void Backdrop(Graphics g, Rectangle r) {
-        if (r.Width < 2 || r.Height < 2) return;
-        using (var lg = new LinearGradientBrush(r, Color.FromArgb(19, 26, 42), Color.FromArgb(10, 14, 22), 90f)) g.FillRectangle(lg, r);
-        Glow(g, new RectangleF(r.Right - r.Width * 0.6f, r.Top - r.Height * 0.6f, r.Width * 0.9f, r.Height * 1.1f), Color.FromArgb(52, Palette.Accent));
-        Glow(g, new RectangleF(r.Left - r.Width * 0.3f, r.Bottom - r.Height * 0.6f, r.Width * 0.75f, r.Height * 1.0f), Color.FromArgb(40, 139, 92, 246));
-    }
-
-    static void Glow(Graphics g, RectangleF e, Color c) {
-        if (e.Width < 2 || e.Height < 2) return;
-        using (var path = new GraphicsPath()) {
-            path.AddEllipse(e);
-            using (var pb = new PathGradientBrush(path)) {
-                pb.CenterColor = c;
-                pb.SurroundColors = new[] { Color.FromArgb(0, c) };
-                g.FillPath(pb, path);
-            }
-        }
-    }
-
-    // Glossy sheen over a rounded shape: a white gradient fading out down the top half,
-    // plus a bright 1px highlight along the top edge. 'strength' is the sheen's alpha (0-255).
-    public static void Gloss(Graphics g, Rectangle r, int radius, int strength) {
-        if (r.Width < 4 || r.Height < 4) return;
-        var oldMode = g.SmoothingMode;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        using (var path = Round(r, radius, true)) {
-            var oldClip = g.Clip;
-            g.SetClip(path, CombineMode.Intersect);
-            var top = new Rectangle(r.X, r.Y, r.Width, r.Height / 2 + 1);
-            using (var lg = new LinearGradientBrush(new Rectangle(top.X, top.Y - 1, top.Width, top.Height + 2),
-                       Color.FromArgb(strength, Color.White), Color.FromArgb(0, Color.White), 90f))
-                g.FillRectangle(lg, top);
-            using (var p = new Pen(Color.FromArgb(Math.Min(255, strength * 2), Color.White)))
-                g.DrawLine(p, r.X + radius, r.Y + 1, r.Right - radius, r.Y + 1);
-            g.Clip = oldClip;
-        }
-        g.SmoothingMode = oldMode;
-    }
-
-    // Three dots across the middle of a splitter bar.
-    public static void Grip(Graphics g, Rectangle r, bool verticalBar, Color c) {
-        var old = g.SmoothingMode;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        float cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f;
-        using (var b = new SolidBrush(c))
-            for (int i = -1; i <= 1; i++) {
-                if (verticalBar) g.FillEllipse(b, cx - 1.5f, cy + i * 6 - 1.5f, 3, 3);
-                else g.FillEllipse(b, cx + i * 6 - 1.5f, cy - 1.5f, 3, 3);
-            }
-        g.SmoothingMode = old;
-    }
-
     // App icon: accent rounded square with a white terminal prompt.
     public static Bitmap AppIcon(int s) {
         var bmp = new Bitmap(s, s);
@@ -623,7 +629,7 @@ public class UiButton : Control, IButtonControl {
                  ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
         BackColor = Color.Transparent;
         Cursor = Cursors.Hand;
-        Height = 32;
+        Height = 28;
     }
 
     public void NotifyDefault(bool value) { }
@@ -649,17 +655,14 @@ public class UiButton : Control, IButtonControl {
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         var r = new Rectangle(0, 0, Width - 1, Height - 1);
-        // secondary buttons are frosted glass (translucent white over whatever is behind them)
+        // flat IDE buttons: accent fill for the primary one, grey for the rest
         Color fill, border, text;
-        int gloss;
-        if (!Enabled) { fill = Color.FromArgb(10, Color.White); border = Color.FromArgb(22, Color.White); text = Palette.Faint; gloss = 0; }
-        else if (Primary) { fill = down ? Palette.AccentDown : hot ? Palette.AccentHover : Palette.Accent; border = Color.FromArgb(90, Color.White); text = Color.White; gloss = 70; }
-        else { fill = Color.FromArgb(down ? 14 : hot ? 34 : 20, Color.White); border = Color.FromArgb(hot ? 70 : 40, Color.White); text = Palette.Text; gloss = 26; }
+        if (!Enabled) { fill = Palette.Raised; border = Color.FromArgb(18, Color.White); text = Palette.Faint; }
+        else if (Primary) { fill = down ? Palette.AccentDown : hot ? Palette.AccentHover : Palette.Accent; border = Color.FromArgb(18, Color.White); text = Color.White; }
+        else { fill = down ? Palette.Hover : hot ? Palette.InputBorder : Palette.Raised; border = Color.FromArgb(18, Color.White); text = Palette.Text; }
         if (Focused && ShowFocusCues && Enabled) border = Primary ? Color.White : Palette.Accent;
-        using (var path = Glyphs.Round(r, 6, true)) {
+        using (var path = Glyphs.Round(r, 3, true)) {
             using (var b = new SolidBrush(fill)) g.FillPath(b, path);
-            if (gloss > 0) Glyphs.Gloss(g, r, 6, gloss);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
             using (var p = new Pen(border)) g.DrawPath(p, path);
         }
         TextRenderer.DrawText(g, Text, Font, ClientRectangle, text,
@@ -691,7 +694,7 @@ public class ToggleSwitch : Control {
         Height = 22;
     }
 
-    void FitWidth() { Width = 44 + TextRenderer.MeasureText(Text, Font).Width; }
+    void FitWidth() { Width = 30 + TextRenderer.MeasureText(Text, Font).Width; }
     protected override void OnTextChanged(EventArgs e) { FitWidth(); Invalidate(); base.OnTextChanged(e); }
     protected override void OnFontChanged(EventArgs e) { FitWidth(); base.OnFontChanged(e); }
     protected override void OnClick(EventArgs e) { Checked = !Checked; base.OnClick(e); }
@@ -702,22 +705,22 @@ public class ToggleSwitch : Control {
     protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
 
     protected override void OnPaint(PaintEventArgs e) {
+        // drawn as an IDE settings checkbox: a small square box with a tick
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        var track = new Rectangle(0, (Height - 18) / 2, 34, 18);
-        Color fill = isChecked ? (hot ? Palette.AccentHover : Palette.Accent) : Color.FromArgb(hot ? 34 : 20, Color.White);
-        using (var path = Glyphs.Round(track, 9, true)) {
+        var box = new Rectangle(0, (Height - 18) / 2, 17, 17);
+        Color fill = isChecked ? (hot ? Palette.AccentHover : Palette.Accent) : Palette.Raised;
+        Color edge = Focused && ShowFocusCues ? Palette.Accent : isChecked ? fill : hot ? Palette.Muted : Palette.InputBorder;
+        using (var path = Glyphs.Round(box, 3, true)) {
             using (var b = new SolidBrush(fill)) g.FillPath(b, path);
-            Glyphs.Gloss(g, track, 9, isChecked ? 60 : 24);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            if (!isChecked || (Focused && ShowFocusCues))
-                using (var p = new Pen(Focused && ShowFocusCues ? Palette.Text : Color.FromArgb(60, Color.White))) g.DrawPath(p, path);
+            using (var p = new Pen(edge)) g.DrawPath(p, path);
         }
-        int knobX = isChecked ? track.Right - 15 : track.X + 3;
-        var knob = new Rectangle(knobX, track.Y + 3, 12, 12);
-        using (var b = new LinearGradientBrush(knob, Color.White, isChecked ? Color.FromArgb(214, 226, 255) : Palette.Muted, 90f))
-            g.FillEllipse(b, knob);
-        var tr = new Rectangle(44, 0, Width - 44, Height);
+        if (isChecked)
+            using (var p = new Pen(Color.White, 1.7f)) {
+                p.StartCap = LineCap.Round; p.EndCap = LineCap.Round; p.LineJoin = LineJoin.Round;
+                g.DrawLines(p, new[] { new PointF(box.X + 4, box.Y + 9), new PointF(box.X + 7.5f, box.Y + 12.5f), new PointF(box.X + 13.5f, box.Y + 5) });
+            }
+        var tr = new Rectangle(28, 0, Width - 28, Height);
         TextRenderer.DrawText(g, Text, Font, tr, ForeColor,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
     }
@@ -752,6 +755,47 @@ public class GlyphButton : Control {
         }
         Color c = !Enabled ? Palette.Faint : hot ? (Danger ? Color.White : Palette.Text) : Palette.Muted;
         Glyphs.Draw(e.Graphics, glyph, ClientRectangle, c);
+    }
+}
+
+// Activity bar button: a large line icon; the selected one is bright with an accent bar on its left
+// edge. Badge > 0 shows a count in a small accent circle (e.g. open sessions).
+public class ActivityButton : Control {
+    Glyph glyph;
+    bool selected, hot;
+    int badge;
+    public Glyph Glyph { get { return glyph; } set { glyph = value; Invalidate(); } }
+    public bool Selected { get { return selected; } set { selected = value; Invalidate(); } }
+    public int Badge { get { return badge; } set { badge = value; Invalidate(); } }
+
+    public ActivityButton() {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                 ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.Selectable, false);
+        BackColor = Palette.Surface;
+        Size = new Size(48, 48);
+        Cursor = Cursors.Hand;
+    }
+
+    protected override void OnMouseEnter(EventArgs e) { hot = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { hot = false; Invalidate(); base.OnMouseLeave(e); }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        g.Clear(BackColor);
+        if (selected) using (var b = new SolidBrush(Palette.Accent)) g.FillRectangle(b, 0, 0, 2, Height);
+        Glyphs.Draw(g, glyph, new Rectangle((Width - 34) / 2, (Height - 34) / 2, 34, 34), selected || hot ? Palette.TextBright : Palette.Muted);
+        if (badge > 0) {
+            string s = badge > 99 ? "99+" : badge.ToString();
+            using (var f = new Font("Segoe UI Semibold", 7f)) {
+                int w = Math.Max(16, TextRenderer.MeasureText(s, f).Width + 2);
+                var r = new Rectangle(Width - w - 6, Height - 22, w, 16);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var path = Glyphs.Round(r, 7, true)) using (var b = new SolidBrush(Palette.Accent)) g.FillPath(b, path);
+                TextRenderer.DrawText(g, s, f, r, Color.White,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+            }
+        }
     }
 }
 
@@ -806,9 +850,9 @@ public class StripTabEventArgs : EventArgs {
     public StripTabEventArgs(int index, Point location) { Index = index; Location = location; }
 }
 
-// Tab strip: rounded "pill" tabs with project badges, a glowing accent underline that slides to the
-// selected tab, a close button on the selected / hovered tab, "+" after the last tab and an
-// "all tabs" list button at the right end; the mouse wheel steps through tabs.
+// Tab strip, IDE style: flat rectangular tabs with project badges; the selected tab takes the editor's
+// colour with an accent line along its top. Close button on the selected / hovered tab, "+" after the
+// last tab and an "all tabs" list button at the right end; the mouse wheel steps through tabs.
 public class TabStripControl : Control {
     public readonly List<StripTab> Tabs = new List<StripTab>();
     public event EventHandler<StripTabEventArgs> TabSelected;
@@ -817,52 +861,26 @@ public class TabStripControl : Control {
     public event EventHandler<StripTabEventArgs> ListClicked;   // Location = bottom-right of the button
     public event EventHandler AddClicked;
 
-    const int TabTop = 7, TabGap = 4, MinTab = 72, MaxTab = 260, Badge = 18, BadgeStep = 11;
+    const int MinTab = 72, MaxTab = 240, Badge = 16, BadgeStep = 10;
     const TextFormatFlags TextFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
         TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
     int selected = -1, hover = -1;
     bool hoverClose, hoverAdd, hoverList;
     Rectangle addRect, listRect;
-    Font bold;
     readonly ToolTip tip = new ToolTip();
     string tipText;
-    readonly System.Windows.Forms.Timer anim = new System.Windows.Forms.Timer();
-    float indX = -1, indW;   // underline position, eased toward the selected tab
-    bool animating;
 
     public TabStripControl() {
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
                  ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         SetStyle(ControlStyles.Selectable, false);
         BackColor = Palette.StripBg;
-        Height = 46;
-        anim.Interval = 15;
-        anim.Tick += (s, e) => StepAnimation();
+        Height = 35;
     }
 
     public int SelectedIndex {
         get { return selected; }
-        set {
-            if (value != selected) {
-                animating = selected >= 0 && indX >= 0;
-                selected = value;
-                if (animating) anim.Start();
-            }
-            Invalidate();
-        }
-    }
-
-    void StepAnimation() {
-        var rects = LayoutTabs();
-        if (selected < 0 || selected >= rects.Length) { animating = false; anim.Stop(); return; }
-        var t = rects[selected];
-        indX += (t.X - indX) * 0.3f;
-        indW += (t.Width - indW) * 0.3f;
-        if (Math.Abs(t.X - indX) < 0.5f && Math.Abs(t.Width - indW) < 0.5f) {
-            indX = t.X; indW = t.Width;
-            animating = false; anim.Stop();
-        }
-        Invalidate();
+        set { selected = value; Invalidate(); }
     }
 
     static int BadgeWidth(StripTab t) {
@@ -871,40 +889,32 @@ public class TabStripControl : Control {
         return n == 0 ? 0 : Badge + (n - 1) * BadgeStep;
     }
 
-    Font Bold {
-        get {
-            if (bold == null) bold = new Font("Segoe UI Semibold", Font.Size, FontStyle.Regular, Font.Unit);
-            return bold;
-        }
-    }
-    protected override void OnFontChanged(EventArgs e) { bold = null; base.OnFontChanged(e); }
-
     Rectangle[] LayoutTabs() {
-        int tabH = Height - TabTop * 2 - 2;
-        listRect = new Rectangle(Width - 40, TabTop + 1, 30, tabH - 2);
-        int n = Tabs.Count, avail = Width - 16 - 36 - 46, total = 0;
+        int tabH = Height - 1, btnY = (Height - 24) / 2;
+        listRect = new Rectangle(Width - 34, btnY, 26, 24);
+        int n = Tabs.Count, avail = Width - 40 - 36, total = 0;
         var widths = new int[n];
         for (int i = 0; i < n; i++) {
             int bw = BadgeWidth(Tabs[i]);
-            int w = TextRenderer.MeasureText(Tabs[i].Text ?? "", Bold).Width + 26 + (bw > 0 ? bw + 8 : 0) + (Tabs[i].Closable ? 22 : 0);
-            widths[i] = Math.Max(96, Math.Min(MaxTab, w));
-            total += widths[i] + TabGap;
+            int w = TextRenderer.MeasureText(Tabs[i].Text ?? "", Font).Width + 24 + (bw > 0 ? bw + 8 : 0) + (Tabs[i].Closable ? 24 : 0);
+            widths[i] = Math.Max(90, Math.Min(MaxTab, w));
+            total += widths[i];
         }
         if (n > 0 && total > avail) {
-            int each = Math.Max(MinTab, avail / n - TabGap);
+            int each = Math.Max(MinTab, avail / n);
             for (int i = 0; i < n; i++) widths[i] = Math.Min(widths[i], each);
         }
         var rects = new Rectangle[n];
-        int x = 10;
+        int x = 0;
         for (int i = 0; i < n; i++) {
-            rects[i] = new Rectangle(x, TabTop, widths[i], tabH);
-            x += widths[i] + TabGap;
+            rects[i] = new Rectangle(x, 0, widths[i], tabH);
+            x += widths[i];
         }
-        addRect = new Rectangle(x + 2, TabTop + 1, 30, tabH - 2);
+        addRect = new Rectangle(x + 5, btnY, 26, 24);
         return rects;
     }
 
-    static Rectangle CloseRect(Rectangle t) { return new Rectangle(t.Right - 26, t.Y + (t.Height - 20) / 2, 20, 20); }
+    static Rectangle CloseRect(Rectangle t) { return new Rectangle(t.Right - 27, t.Y + (t.Height - 20) / 2, 20, 20); }
 
     static void FillRound(Graphics g, Rectangle r, int radius, Color c) {
         g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -921,63 +931,46 @@ public class TabStripControl : Control {
 
     protected override void OnPaint(PaintEventArgs e) {
         var g = e.Graphics;
-        Glyphs.Backdrop(g, ClientRectangle);
-        using (var p = new Pen(Color.FromArgb(40, Color.White))) g.DrawLine(p, 0, Height - 1, Width, Height - 1);
+        g.Clear(Palette.StripBg);
         var rects = LayoutTabs();
-        if (!animating && selected >= 0 && selected < rects.Length) { indX = rects[selected].X; indW = rects[selected].Width; }
+        using (var border = new Pen(Palette.Border)) {
+            g.DrawLine(border, 0, Height - 1, Width, Height - 1);   // under the inactive tabs; the selected one covers it
 
-        for (int i = 0; i < rects.Length; i++) {
-            var t = Tabs[i];
-            var rc = rects[i];
-            bool sel = i == selected, hot = i == hover;
-            Color bg = sel ? Palette.Raised : hot ? Palette.TabHover : BackColor;   // approximate colour behind the badges
-            if (sel || hot) FillRound(g, rc, 8, Color.FromArgb(sel ? 22 : 10, Color.White));   // frosted glass pill
-            if (sel) {
-                Glyphs.Gloss(g, rc, 8, 34);
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                using (var path = Glyphs.Round(rc, 8, true)) using (var p = new Pen(Color.FromArgb(48, Color.White))) g.DrawPath(p, path);
-                g.SmoothingMode = SmoothingMode.None;
-            }
+            for (int i = 0; i < rects.Length; i++) {
+                var t = Tabs[i];
+                var rc = rects[i];
+                bool sel = i == selected, hot = i == hover;
+                Color bg = sel ? Palette.Bg : hot ? Palette.TabHover : Palette.StripBg;
+                using (var b = new SolidBrush(bg)) g.FillRectangle(b, rc.X, 0, rc.Width, sel ? Height : rc.Height);
+                g.DrawLine(border, rc.Right - 1, 0, rc.Right - 1, Height - 1);
+                if (sel) using (var b = new SolidBrush(Palette.Accent)) g.FillRectangle(b, rc.X, 0, rc.Width - 1, 1);
 
-            int x = rc.X + 12, cy = rc.Y + rc.Height / 2;
-            int bw = BadgeWidth(t);
-            if (t.Home) {
-                Glyphs.Draw(g, Glyph.Home, new Rectangle(x, cy - Badge / 2, Badge, Badge), sel ? Palette.Accent : Palette.Muted);
-            } else if (bw > 0) {
-                int n = Math.Min(3, t.Avatars.Length);
-                for (int k = n - 1; k >= 0; k--)   // first badge on top
-                    Glyphs.DrawAvatar(g, t.Avatars[k], new Rectangle(x + k * BadgeStep, cy - Badge / 2, Badge, Badge), bg, !sel && !hot);
-            }
-            if (bw > 0) x += bw + 8;
+                int x = rc.X + 12, cy = rc.Y + rc.Height / 2;
+                int bw = BadgeWidth(t);
+                if (t.Home) {
+                    Glyphs.Draw(g, Glyph.Home, new Rectangle(x, cy - Badge / 2, Badge, Badge), sel ? Palette.Link : Palette.Muted);
+                } else if (bw > 0) {
+                    int n = Math.Min(3, t.Avatars.Length);
+                    for (int k = n - 1; k >= 0; k--)   // first badge on top
+                        Glyphs.DrawAvatar(g, t.Avatars[k], new Rectangle(x + k * BadgeStep, cy - Badge / 2, Badge, Badge), bg, !sel && !hot);
+                }
+                if (bw > 0) x += bw + 8;
 
-            bool showClose = t.Closable && (sel || hot);
-            var tr = new Rectangle(x, rc.Y, rc.Right - x - (t.Closable ? 28 : 12), rc.Height);
-            TextRenderer.DrawText(g, t.Text, sel ? Bold : Font, tr, sel || hot ? Palette.Text : Palette.Muted, TextFlags);
-            if (showClose) {
-                var cr = CloseRect(rc);
-                bool hc = hot && hoverClose;
-                if (hc) FillRound(g, cr, 5, Palette.Hover);
-                Glyphs.Draw(g, Glyph.Close, cr, hc ? Palette.Text : Palette.Muted);
+                var tr = new Rectangle(x, rc.Y, rc.Right - x - (t.Closable ? 30 : 12), rc.Height);
+                TextRenderer.DrawText(g, t.Text, Font, tr, sel ? Palette.TextBright : hot ? Palette.Text : Palette.Muted, TextFlags);
+                if (t.Closable && (sel || hot)) {
+                    var cr = CloseRect(rc);
+                    bool hc = hot && hoverClose;
+                    if (hc) FillRound(g, cr, 4, Color.FromArgb(36, Color.White));
+                    Glyphs.Draw(g, Glyph.Close, cr, hc || sel ? Palette.Text : Palette.Muted);
+                }
             }
         }
 
-        // glowing underline under the selected tab
-        if (selected >= 0 && selected < rects.Length && indX >= 0) {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            float w = Math.Max(10, indW - 28), x0 = indX + (indW - w) / 2, y0 = Height - 5;
-            for (int k = 3; k >= 1; k--)
-                using (var b = new SolidBrush(Color.FromArgb(28, Palette.Accent)))
-                    g.FillEllipse(b, x0 - k * 3, y0 - k * 2, w + k * 6, 3 + k * 4);
-            using (var path = Glyphs.Round(new Rectangle((int)x0, (int)y0, (int)w, 3), 1, true))
-            using (var b = new SolidBrush(Palette.Accent))
-                g.FillPath(b, path);
-            g.SmoothingMode = SmoothingMode.None;
-        }
-
-        if (hoverAdd) FillRound(g, addRect, 6, Color.FromArgb(16, Color.White));
-        Glyphs.Draw(g, Glyph.Add, addRect, hoverAdd ? Palette.Text : Palette.Muted);
-        if (hoverList) FillRound(g, listRect, 6, Color.FromArgb(16, Color.White));
-        Glyphs.Draw(g, Glyph.Chevron, listRect, hoverList ? Palette.Text : Palette.Muted);
+        if (hoverAdd) FillRound(g, addRect, 4, Color.FromArgb(30, Color.White));
+        Glyphs.Draw(g, Glyph.Add, addRect, hoverAdd ? Palette.TextBright : Palette.Muted);
+        if (hoverList) FillRound(g, listRect, 4, Color.FromArgb(30, Color.White));
+        Glyphs.Draw(g, Glyph.Chevron, listRect, hoverList ? Palette.TextBright : Palette.Muted);
     }
 
     static string Shortcut(int i, int count) {
@@ -1049,17 +1042,17 @@ public class TabStripControl : Control {
 }
 
 public class DarkMenuColors : ProfessionalColorTable {
-    public override Color ToolStripDropDownBackground { get { return Palette.Raised; } }
-    public override Color MenuBorder { get { return Palette.Border; } }
-    public override Color MenuItemBorder { get { return Palette.Hover; } }
-    public override Color MenuItemSelected { get { return Palette.Hover; } }
-    public override Color MenuItemSelectedGradientBegin { get { return Palette.Hover; } }
-    public override Color MenuItemSelectedGradientEnd { get { return Palette.Hover; } }
-    public override Color ImageMarginGradientBegin { get { return Palette.Raised; } }
-    public override Color ImageMarginGradientMiddle { get { return Palette.Raised; } }
-    public override Color ImageMarginGradientEnd { get { return Palette.Raised; } }
-    public override Color SeparatorDark { get { return Palette.Border; } }
-    public override Color SeparatorLight { get { return Palette.Raised; } }
+    public override Color ToolStripDropDownBackground { get { return Palette.Bg; } }
+    public override Color MenuBorder { get { return Color.FromArgb(69, 69, 69); } }
+    public override Color MenuItemBorder { get { return Palette.Accent; } }
+    public override Color MenuItemSelected { get { return Palette.Accent; } }
+    public override Color MenuItemSelectedGradientBegin { get { return Palette.Accent; } }
+    public override Color MenuItemSelectedGradientEnd { get { return Palette.Accent; } }
+    public override Color ImageMarginGradientBegin { get { return Palette.Bg; } }
+    public override Color ImageMarginGradientMiddle { get { return Palette.Bg; } }
+    public override Color ImageMarginGradientEnd { get { return Palette.Bg; } }
+    public override Color SeparatorDark { get { return Palette.InputBorder; } }
+    public override Color SeparatorLight { get { return Palette.Bg; } }
 
     public static ToolStripRenderer CreateRenderer() {
         return new ToolStripProfessionalRenderer(new DarkMenuColors()) { RoundedEdges = false };
@@ -1084,7 +1077,7 @@ $MaxPanes   = 8                  # per tab
 # ---------------------------------------------------------------- config
 function Load-Config {
     $cfg = @{ roots = @(); projects = @(); hidden = @(); recent = @(); continue = $false; external = $false; remote = $false; glass = $false; autorun = $false
-              reopen = $true; window = $null; session = $null }
+              reopen = $true; window = $null; session = $null; sidebar = $null }
     if (Test-Path -LiteralPath $ConfigPath) {
         try {
             $j = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
@@ -1100,6 +1093,7 @@ function Load-Config {
             if ($null -ne $j.reopen) { $cfg.reopen = [bool]$j.reopen }   # on unless turned off
             if ($j.window)   { $cfg.window   = $j.window }
             if ($j.session)  { $cfg.session  = $j.session }
+            if ($j.sidebar)  { $cfg.sidebar  = $j.sidebar }
         } catch {
             # unreadable: set it aside (the next save would overwrite it) and start with defaults
             $bad = "$ConfigPath.bad-$(Get-Date -Format yyyyMMdd-HHmmss)"
@@ -1118,6 +1112,7 @@ function Save-Config {
     $script:Config.glass    = $chkGlass.Checked
     $script:Config.autorun  = $chkRun.Checked
     $script:Config.reopen   = $chkReopen.Checked
+    $script:Config.sidebar  = @{ width = $sideBar.Width; hidden = -not $sideBar.Visible; view = $script:SideView }
     [pscustomobject]@{
         roots    = @($script:Config.roots)
         projects = @($script:Config.projects)
@@ -1131,6 +1126,7 @@ function Save-Config {
         reopen   = [bool]$script:Config.reopen
         window   = $script:Config.window
         session  = $script:Config.session
+        sidebar  = $script:Config.sidebar
     } | ConvertTo-Json -Depth 40 | Set-Content -LiteralPath "$ConfigPath.tmp" -Encoding UTF8   # deep enough for nested split layouts
     # swap the finished file in, so a crash mid-write can't leave a truncated config
     if (Test-Path -LiteralPath $ConfigPath) { [System.IO.File]::Replace("$ConfigPath.tmp", $ConfigPath, [NullString]::Value) }   # no backup copy
@@ -1207,17 +1203,19 @@ function Note-Recent($proj) {
     $script:SavePending = $true   # Update-Sessions saves once, rather than once per pane of a grid
 }
 
-# Re-sorts the list after projects were opened, once the Projects tab is showing.
+# Re-sorts the list (and the welcome page's Recent list) after projects were opened.
 function Update-RecentOrder {
-    if (-not $script:RecentDirty -or -not (Get-SelectedTab).IsHome) { return }
+    if (-not $script:RecentDirty) { return }
     $script:RecentDirty = $false
     $script:AllProjects = @(Sort-Projects $script:AllProjects)
     Refresh-List
+    Update-Welcome
 }
 
 function Reload-Projects {
     $script:AllProjects = @(Get-Projects)
     Refresh-List
+    Update-Welcome
 }
 
 function Test-ProjectMatch($p, $q) {
@@ -1237,6 +1235,7 @@ function Refresh-List {
         [void]$item.SubItems.Add($p.Path)
         [void]$item.SubItems.Add($p.Source)
         $item.Tag = $p
+        $item.ToolTipText = $p.Path
         [void]$lv.Items.Add($item)
         if ($script:RecentRank -and $script:RecentRank.ContainsKey($p.Path)) { $script:RecentEnd = $item.Index }
     }
@@ -1245,9 +1244,9 @@ function Refresh-List {
     if ($lv.Items.Count -gt 0 -and $lv.SelectedItems.Count -eq 0) { $lv.Items[0].Selected = $true }
 
     if ($script:AllProjects.Count -eq 0) {
-        $lblStatus.Text = "No projects yet - click `"Add project$Ell`" or `"Root folders$Ell`" to get started."
+        $lblStatus.Text = 'No projects yet - add a project folder or a root folder to get started.'
     } else {
-        $lblStatus.Text = "$($lv.Items.Count) of $($script:AllProjects.Count) projects   $Mid   Enter to open   $Mid   Ctrl+Enter side by side   $Mid   Ctrl+Tab switches tabs"
+        $lblStatus.Text = "$($lv.Items.Count) of $($script:AllProjects.Count) projects   $Mid   Enter to open   $Mid   Ctrl+Enter side by side   $Mid   Ctrl+B toggles the side bar"
     }
 }
 
@@ -1260,10 +1259,12 @@ $script:UiFont    = New-Object System.Drawing.Font('Segoe UI', 9.5)
 $script:BoldFont  = New-Object System.Drawing.Font('Segoe UI Semibold', 9.5)
 $script:SmallFont = New-Object System.Drawing.Font('Segoe UI', 8.5)
 $script:CapsFont  = New-Object System.Drawing.Font('Segoe UI Semibold', 8)
-$script:TitleFont = New-Object System.Drawing.Font('Segoe UI Semibold', 16)
+$script:TitleFont = New-Object System.Drawing.Font('Segoe UI Light', 24)
+$script:H2Font    = New-Object System.Drawing.Font('Segoe UI', 12)
 $script:Brush = @{}
-foreach ($k in 'Bg', 'Surface', 'Raised', 'Selection', 'SelectionDim', 'Accent', 'Running') { $script:Brush[$k] = New-Object System.Drawing.SolidBrush([Palette]::$k) }
+foreach ($k in 'Bg', 'Surface', 'Raised', 'Hover', 'Selection', 'SelectionDim', 'Accent', 'Running') { $script:Brush[$k] = New-Object System.Drawing.SolidBrush([Palette]::$k) }
 $script:BorderPen  = New-Object System.Drawing.Pen([Palette]::Border)
+$script:FocusPen   = New-Object System.Drawing.Pen([Palette]::Accent)
 $script:CellFormat = [System.Windows.Forms.TextFormatFlags]'Left, VerticalCenter, EndEllipsis, SingleLine, NoPrefix'
 $script:Tip = New-Object System.Windows.Forms.ToolTip
 [System.Windows.Forms.ToolStripManager]::Renderer = [DarkMenuColors]::CreateRenderer()   # also covers submenus
@@ -1301,7 +1302,7 @@ function New-SearchBox($cue, $width) {
     $wrap.Tag = $box; $box.Tag = $wrap
     $wrap.Add_Paint({
         param($s, $e)
-        $pen = New-Object System.Drawing.Pen($(if ($this.Tag.Focused) { [Palette]::Accent } else { [Palette]::Border }))
+        $pen = New-Object System.Drawing.Pen($(if ($this.Tag.Focused) { [Palette]::Accent } else { [Palette]::InputBorder }))
         $e.Graphics.DrawRectangle($pen, 0, 0, $this.Width - 1, $this.Height - 1)
         $pen.Dispose()
         [Glyphs]::Draw($e.Graphics, 'Search', (New-Object System.Drawing.Rectangle(6, 0, 22, $this.Height)), [Palette]::Muted)
@@ -1345,7 +1346,7 @@ function New-Menu {
     $m = New-Object System.Windows.Forms.ContextMenuStrip
     $m.Renderer = [DarkMenuColors]::CreateRenderer()
     $m.ShowImageMargin = $false
-    $m.BackColor = [Palette]::Raised; $m.ForeColor = [Palette]::Text
+    $m.BackColor = [Palette]::Bg; $m.ForeColor = [Palette]::Text
     $m.Font = $script:UiFont
     return $m
 }
@@ -1355,7 +1356,7 @@ function New-MenuItem($text, $tag) {
     $mi = New-Object System.Windows.Forms.ToolStripMenuItem($text)
     $mi.ForeColor = [Palette]::Text
     $mi.Tag = $tag
-    $mi.DropDown.BackColor = [Palette]::Raised
+    $mi.DropDown.BackColor = [Palette]::Bg
     $mi.DropDown.ShowImageMargin = $false
     return $mi
 }
@@ -1495,6 +1496,7 @@ function Dock-Console($pane) {
     foreach ($c in @($pane.View.Controls)) { $c.Dispose() }   # the "Starting..." note
     $pane.Fresh = $true   # conhost only paints after a later re-fit
     Fit-Pane $pane
+    $sessList.Invalidate()   # no longer "starting"
     if ($pane.Tab -eq (Get-SelectedTab) -and (Get-ActivePane $pane.Tab) -eq $pane -and $form.ContainsFocus) { Focus-Pane $pane }
 }
 
@@ -1515,55 +1517,9 @@ function Update-PendingConsoles {
     if ($waiting -eq 0) { $dockTimer.Stop() }
 }
 
-# Pane cards have rounded corners: the card's window region (inset 1px) clips it and the console docked
-# in it, and the container behind paints an anti-aliased rounded shape in the card's outline colour,
-# which shows as a smooth 1px rim all the way round, curves included.
-$CardRadius = 10
-
-function Set-CardRegion($card) {
-    if ($card.Width -lt 4 -or $card.Height -lt 4) { return }
-    $path = [Glyphs]::Round((New-Object System.Drawing.Rectangle(1, 1, ($card.Width - 2), ($card.Height - 2))), ($CardRadius - 1), $true)
-    $old = $card.Region
-    $card.Region = New-Object System.Drawing.Region($path)
-    $path.Dispose()
-    if ($old) { $old.Dispose() }
-    if ($card.Parent) { $card.Parent.Invalidate() }
-}
-
-$GlowSize = 4   # px of soft glow around the active pane (fits in the containers' padding)
-
-function Paint-CardEdges($container, $e) {
-    $e.Graphics.SmoothingMode = 'AntiAlias'
-    foreach ($c in $container.Controls) {
-        if ("$($c.Tag)" -notlike 'card*') { continue }
-        if ($c.Tag -eq 'card-active') {
-            # soft accent glow, layered outside-in so it fades away from the card
-            for ($i = $GlowSize; $i -ge 1; $i--) {
-                $r = [System.Drawing.Rectangle]::Inflate($c.Bounds, $i, $i)
-                $path = [Glyphs]::Round($r, ($CardRadius + $i), $true)
-                $b = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb((10 + ($GlowSize - $i) * 9), [Palette]::Accent))
-                $e.Graphics.FillPath($b, $path)
-                $b.Dispose(); $path.Dispose()
-            }
-        }
-        $path = [Glyphs]::Round($c.Bounds, $CardRadius, $true)
-        $b = New-Object System.Drawing.SolidBrush($c.BackColor)
-        $e.Graphics.FillPath($b, $path)
-        $b.Dispose(); $path.Dispose()
-    }
-}
-
-# Containers that can hold a card (a tab body, either side of a split).
-function Add-CardEdges($container) {
-    $container.Add_Paint({ param($s, $e) Paint-CardEdges $s $e })
-    $container.Add_Resize({ $this.Invalidate() })
-}
-
 function New-Tab {
     $body = New-Object System.Windows.Forms.Panel
     $body.Dock = 'Fill'; $body.BackColor = [Palette]::Bg; $body.Visible = $false
-    $body.Padding = '6,6,6,6'   # panes float as cards with a gap around them
-    Add-CardEdges $body
     $content.Controls.Add($body)
     $tab = [pscustomobject]@{
         IsHome = $false; Body = $body; Active = $null
@@ -1578,20 +1534,17 @@ function New-Tab {
 
 # A pane: header (name, path, split/close buttons) above the panel the console is docked into.
 function New-Pane($tab, $proj, $console) {
-    # a card: 1px outline (the frame's own colour showing through its padding; accent when active)
+    # an editor group: 1px outline (the frame's own colour showing through its padding; accent when active)
     $frame = New-Object System.Windows.Forms.Panel
     $frame.Dock = 'Fill'; $frame.BackColor = [Palette]::Border; $frame.Padding = '1,1,1,1'
-    $frame.Tag = 'card'
-    $frame.Add_Resize({ Set-CardRegion $this })
 
     $header = New-Object System.Windows.Forms.Panel
-    $header.Dock = 'Top'; $header.Height = 34; $header.BackColor = [Palette]::Surface
-    $header.Add_Paint({ param($s, $e) [Glyphs]::Gloss($e.Graphics, $s.ClientRectangle, 1, 22) })   # glossy sheen
+    $header.Dock = 'Top'; $header.Height = 30; $header.BackColor = [Palette]::Surface
 
     $badge = New-Object System.Windows.Forms.PictureBox
-    $badge.Dock = 'Left'; $badge.Width = 34; $badge.SizeMode = 'CenterImage'
+    $badge.Dock = 'Left'; $badge.Width = 32; $badge.SizeMode = 'CenterImage'
     $badge.BackColor = [System.Drawing.Color]::Transparent
-    $badge.Image = [Glyphs]::Avatar($proj.Name, 20)
+    $badge.Image = [Glyphs]::Avatar($proj.Name, 16)
 
     $title = New-Object PaneTitle   # project name and folder on one baseline
     $title.Dock = 'Fill'
@@ -1601,7 +1554,7 @@ function New-Pane($tab, $proj, $console) {
 
     $btns = New-Object System.Windows.Forms.FlowLayoutPanel
     $btns.Dock = 'Right'; $btns.AutoSize = $true; $btns.WrapContents = $false
-    $btns.Padding = '0,5,6,0'; $btns.BackColor = [System.Drawing.Color]::Transparent
+    $btns.Padding = '0,3,4,0'; $btns.BackColor = [System.Drawing.Color]::Transparent
 
     $view = New-Object System.Windows.Forms.Panel
     $view.Dock = 'Fill'; $view.BackColor = [System.Drawing.Color]::Black
@@ -1669,12 +1622,11 @@ function New-Split($orientation) {
     $sc = New-Object System.Windows.Forms.SplitContainer
     $sc.Size = New-Object System.Drawing.Size(4000, 4000)   # room for the min sizes until it's docked
     $sc.Orientation = $orientation
-    $sc.SplitterWidth = 6; $sc.TabStop = $false
-    $sc.BackColor = [Palette]::Bg   # the splitter is a gap between cards, with grip dots that light up on hover
+    $sc.SplitterWidth = 4; $sc.TabStop = $false
+    $sc.BackColor = [Palette]::Bg   # the splitter is a thin gap between panes that lights up on hover
     $sc.Add_Paint({
         param($s, $e)
-        $c = if ($s.Tag) { [Palette]::Accent } else { [Palette]::Faint }
-        [Glyphs]::Grip($e.Graphics, $s.SplitterRectangle, ($s.Orientation -eq 'Vertical'), $c)
+        if ($s.Tag) { $e.Graphics.FillRectangle($script:Brush.Accent, $s.SplitterRectangle) }
     })
     $sc.Add_MouseMove({
         param($s, $e)
@@ -1683,9 +1635,6 @@ function New-Split($orientation) {
     })
     $sc.Add_MouseLeave({ $this.Tag = $false; $this.Invalidate() })
     $sc.Panel1.BackColor = [Palette]::Bg; $sc.Panel2.BackColor = [Palette]::Bg
-    $sc.Panel1.Padding = '4,4,4,4'; $sc.Panel2.Padding = '4,4,4,4'   # room for the active pane's glow
-    Add-CardEdges $sc.Panel1
-    Add-CardEdges $sc.Panel2
     $sc.Panel1MinSize = 60; $sc.Panel2MinSize = 60
     $sc.Dock = 'Fill'
     $sc.Add_SplitterMoved({ Focus-Pane (Get-ActivePane (Get-SelectedTab)) })
@@ -1879,9 +1828,10 @@ function Select-Tab($tab) {
     $tab.Body.Visible = $true
     $tab.Body.BringToFront()
     foreach ($t in $strip.Tabs) { if ($t.Tag -ne $tab) { $t.Tag.Body.Visible = $false } }
+    Update-RecentOrder
+    $sessList.Invalidate()
     if ($tab.IsHome) {
-        Update-RecentOrder
-        [void]$txtSearch.Focus()
+        if ($viewProjects.Visible -and $sideBar.Visible) { [void]$txtSearch.Focus() }
     } else {
         $script:LastTab = $tab
         foreach ($p in $tab.Panes) { Fit-Pane $p }
@@ -1951,11 +1901,10 @@ function Set-ActivePane($pane, $focus) {
     foreach ($p in $tab.Panes) {
         $on = ($p -eq $pane)
         $p.Frame.BackColor  = if ($on -and $multi) { [Palette]::ActiveRim } else { [Palette]::Border }
-        $p.Frame.Tag        = if ($on -and $multi) { 'card-active' } else { 'card' }
-        if ($p.Frame.Parent) { $p.Frame.Parent.Invalidate() }   # repaint the smoothed corners in the new colour
         $p.Header.BackColor = if ($on -and $multi) { [Palette]::ActiveHeader } else { [Palette]::Surface }
-        $p.NameLabel.ForeColor = if ($on -or -not $multi) { [Palette]::Text } else { [Palette]::Muted }
+        $p.NameLabel.ForeColor = if ($on -or -not $multi) { [Palette]::TextBright } else { [Palette]::Muted }
     }
+    if ($sessList) { $sessList.Invalidate() }
     if ($focus) { Focus-Pane $pane }
 }
 
@@ -1967,12 +1916,15 @@ function Update-TabTitle($tab) {
     Update-OpenMarks
 }
 
-# Projects with an open session get a green dot in the project list.
+# Projects with an open session get a green dot in the project list; the Open sessions view and the
+# status bar follow along.
 $script:OpenPaths = @{}
 function Update-OpenMarks {
     $script:OpenPaths = @{}
     foreach ($p in (Get-AllPanes)) { $script:OpenPaths[$p.Project.Path] = $true }
     $lv.Invalidate()
+    Update-SessionList
+    Update-StatusItems
 }
 
 function Fit-Pane($pane) {
@@ -1992,6 +1944,7 @@ function Close-Pane($pane) {
     if (-not $pane -or $pane.Closing) { return }
     $pane.Closing = (Get-Date).AddSeconds(3)
     $pane.NameLabel.Text = "$($pane.Project.Name) (closing$Ell)"
+    $sessList.Invalidate()
     if ($pane.Hwnd -eq [IntPtr]::Zero) {   # still starting: nothing to ask yet
         if (-not $pane.Proc.HasExited) { & taskkill.exe /T /F /PID $pane.Proc.Id 2>&1 | Out-Null }
         return
@@ -2206,6 +2159,7 @@ function Pick-Project($caption, $default) {
     $lb.DrawMode = 'OwnerDrawFixed'; $lb.ItemHeight = 44
     $lb.BackColor = [Palette]::Bg; $lb.ForeColor = [Palette]::Text
     $lb.Add_DrawItem({ param($s, $e) Draw-ProjectItem $e $s.Items })
+    $lb.Add_HandleCreated({ [UiNative]::DarkScrollBars($this.Handle) })
 
     $bar = New-DialogBar
     $bOk = New-Btn 'Open' -Primary
@@ -2282,6 +2236,7 @@ function Show-RootsDialog {
     $lb.DrawMode = 'OwnerDrawFixed'; $lb.ItemHeight = 32
     $lb.BackColor = [Palette]::Bg; $lb.ForeColor = [Palette]::Text
     $lb.Add_DrawItem($drawPath)
+    $lb.Add_HandleCreated({ [UiNative]::DarkScrollBars($this.Handle) })
     foreach ($r in $script:Config.roots) { [void]$lb.Items.Add($r) }
 
     # projects hidden with "Remove", which can be brought back from here
@@ -2294,6 +2249,7 @@ function Show-RootsDialog {
     $hid.DrawMode = 'OwnerDrawFixed'; $hid.ItemHeight = 32
     $hid.BackColor = [Palette]::Bg; $hid.ForeColor = [Palette]::Text
     $hid.Add_DrawItem($drawPath)
+    $hid.Add_HandleCreated({ [UiNative]::DarkScrollBars($this.Handle) })
     foreach ($h in $script:Config.hidden) { [void]$hid.Items.Add([string]$h) }
     $hidBar = New-Object System.Windows.Forms.FlowLayoutPanel
     $hidBar.Dock = 'Bottom'; $hidBar.Height = 44; $hidBar.Padding = '0,8,0,0'
@@ -2343,71 +2299,209 @@ function Show-RootsDialog {
 }
 
 # ---------------------------------------------------------------- UI
+# IDE layout: activity bar | side bar (Projects / Open sessions / Settings) | editor area (tab strip over
+# the tabs), with a status bar along the bottom. The first tab is a Welcome page.
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'Agent Tabs'
 $form.Size = New-Object System.Drawing.Size(1280, 800)
-$form.MinimumSize = New-Object System.Drawing.Size(720, 440)
+$form.MinimumSize = New-Object System.Drawing.Size(800, 480)
 $form.StartPosition = 'CenterScreen'
 $form.Font = $script:UiFont
 $form.BackColor = [Palette]::Bg
 $form.ForeColor = [Palette]::Text
 $form.KeyPreview = $true
 $form.Icon = [System.Drawing.Icon]::FromHandle(([Glyphs]::AppIcon(32)).GetHicon())
-$form.Add_HandleCreated({ [UiNative]::GlassTitleBar($this.Handle, [Palette]::StripBg) })
+$form.Add_HandleCreated({ [UiNative]::DarkTitleBar($this.Handle, [Palette]::Surface) })
 # remembered across a minimize, so closing from the taskbar keeps a maximized window maximized
 $form.Add_Resize({ if ($this.WindowState -ne 'Minimized') { $script:WasMaximized = ($this.WindowState -eq 'Maximized') } })
 
-# tab strip: "Projects" home tab + one tab per workspace of embedded sessions
+function Enable-DoubleBuffer($c) {
+    $c.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'NonPublic, Instance').SetValue($c, $true, $null)
+}
+
+function Set-DarkScrollBars($c) { $c.Add_HandleCreated({ [UiNative]::DarkScrollBars($this.Handle) }) }
+
+function New-Label($text, $font, $color, $x, $y) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.Text = $text; $l.Font = $font; $l.ForeColor = $color; $l.AutoSize = $true
+    $l.BackColor = [System.Drawing.Color]::Transparent
+    $l.Location = New-Object System.Drawing.Point($x, $y)
+    return $l
+}
+
+# A link that runs $action with $arg when clicked.
+function New-Link($text, $x, $y, $arg, $action) {
+    $l = New-Object System.Windows.Forms.LinkLabel
+    $l.Text = $text; $l.AutoSize = $true; $l.Font = $script:UiFont
+    $l.Location = New-Object System.Drawing.Point($x, $y)
+    $l.LinkColor = [Palette]::Link; $l.ActiveLinkColor = [Palette]::Link; $l.VisitedLinkColor = [Palette]::Link
+    $l.LinkBehavior = 'HoverUnderline'
+    $l.BackColor = [System.Drawing.Color]::Transparent
+    $l.Tag = @{ Arg = $arg; Action = $action }
+    $l.Add_LinkClicked({ & $this.Tag.Action $this.Tag.Arg })
+    return $l
+}
+
+# ---- editor area: the tab strip over the tab bodies
+$editor = New-Object System.Windows.Forms.Panel
+$editor.Dock = 'Fill'; $editor.BackColor = [Palette]::Bg
+
+# tab strip: "Welcome" home tab + one tab per workspace of embedded sessions
 $strip = New-Object TabStripControl
-$strip.Dock = 'Top'; $strip.Height = 46; $strip.Font = $script:UiFont
+$strip.Dock = 'Top'; $strip.Height = 35; $strip.Font = $script:UiFont
 
 $content = New-Object System.Windows.Forms.Panel
 $content.Dock = 'Fill'; $content.BackColor = [Palette]::Bg
+$editor.Controls.Add($content)
+$editor.Controls.Add($strip)
 
+# ---- welcome page (the first tab): start actions, recent projects, shortcuts
 $homePanel = New-Object System.Windows.Forms.Panel
-$homePanel.Dock = 'Fill'; $homePanel.Padding = '20,10,20,8'; $homePanel.BackColor = [Palette]::Bg
+$homePanel.Dock = 'Fill'; $homePanel.BackColor = [Palette]::Bg; $homePanel.AutoScroll = $true
+$welcome = New-Object System.Windows.Forms.Panel
+$welcome.Size = New-Object System.Drawing.Size(760, 470); $welcome.BackColor = [Palette]::Bg
+$homePanel.Controls.Add($welcome)
+foreach ($c in @($homePanel, $welcome)) { Enable-DoubleBuffer $c }
+Set-DarkScrollBars $homePanel
 
-# header: title, subtitle, search
-$hdr = New-Object System.Windows.Forms.Panel
-$hdr.Size = New-Object System.Drawing.Size(1000, 70)   # laid out at this width so the search box anchors right
-$logo = New-Object System.Windows.Forms.PictureBox
-$logo.Size = New-Object System.Drawing.Size(28, 28)
-$logo.Location = New-Object System.Drawing.Point(0, 8)
-$logo.Image = [Glyphs]::AppIcon(28)
-$lblTitle = New-Object System.Windows.Forms.Label
-$lblTitle.Text = 'Projects'; $lblTitle.Font = $script:TitleFont; $lblTitle.AutoSize = $true
-$lblTitle.Location = New-Object System.Drawing.Point(34, 4); $lblTitle.ForeColor = [Palette]::Text
-$lblSub = New-Object System.Windows.Forms.Label
-$lblSub.Text = 'Open Claude Code in a project, or select several and work on them side by side.'
-$lblSub.AutoSize = $true; $lblSub.Location = New-Object System.Drawing.Point(0, 44); $lblSub.ForeColor = [Palette]::Muted
-$searchWrap = New-SearchBox "Search projects$Ell" 340
-$searchWrap.Location = New-Object System.Drawing.Point(660, 8)
-$searchWrap.Anchor = 'Top, Right'
+function Center-Welcome {
+    $x = [Math]::Max(32, [int](($homePanel.ClientSize.Width - $welcome.Width) / 2))
+    $y = [Math]::Max(24, [int](($homePanel.ClientSize.Height - $welcome.Height) / 2.5))
+    $welcome.Location = New-Object System.Drawing.Point($x, $y)
+}
+$homePanel.Add_Resize({ Center-Welcome })
+
+$wLogo = New-Object System.Windows.Forms.PictureBox
+$wLogo.Size = New-Object System.Drawing.Size(52, 52)
+$wLogo.Location = New-Object System.Drawing.Point(0, 4)
+$wLogo.Image = [Glyphs]::AppIcon(52)
+$welcome.Controls.Add($wLogo)
+$welcome.Controls.Add((New-Label 'Agent Tabs' $script:TitleFont ([Palette]::TextBright) 64 0))
+$welcome.Controls.Add((New-Label 'Claude Code in your projects, side by side' $script:H2Font ([Palette]::Muted) 70 46))
+
+$welcome.Controls.Add((New-Label 'Start' $script:H2Font ([Palette]::TextBright) 0 106))
+$startLinks = @(
+    @("Open a project$Ell", { $p = Pick-Project 'Open in new tab' $null; if ($p) { Open-Project $p } }),
+    @("Add a project folder$Ell", { Add-Project }),
+    @("Choose root folders$Ell", { Show-RootsDialog }),
+    @('Settings', { Show-SideView 'settings' })
+)
+for ($i = 0; $i -lt $startLinks.Count; $i++) {
+    $welcome.Controls.Add((New-Link $startLinks[$i][0] 0 (140 + 26 * $i) $null $startLinks[$i][1]))
+}
+
+$welcome.Controls.Add((New-Label 'Recent' $script:H2Font ([Palette]::TextBright) 0 262))
+$recentHost = New-Object System.Windows.Forms.Panel
+$recentHost.Location = New-Object System.Drawing.Point(0, 296)
+$recentHost.Size = New-Object System.Drawing.Size(380, 170)
+$recentHost.BackColor = [System.Drawing.Color]::Transparent
+$welcome.Controls.Add($recentHost)
+
+$welcome.Controls.Add((New-Label 'Keyboard shortcuts' $script:H2Font ([Palette]::TextBright) 420 106))
+$keys = @(
+    @('Enter', 'Open the selected project'),
+    @('Ctrl+Enter', 'Open selected side by side'),
+    @('Ctrl+T', 'Open a project in a new tab'),
+    @('Ctrl+Tab', 'Next / previous tab'),
+    @("Ctrl+1 $Ell Ctrl+9", 'Go to a tab'),
+    @('Ctrl+Arrow keys', 'Move between panes'),
+    @('Ctrl+W', 'Close the pane'),
+    @('Ctrl+B', 'Show or hide the side bar')
+)
+for ($i = 0; $i -lt $keys.Count; $i++) {
+    $welcome.Controls.Add((New-Label $keys[$i][0] $script:UiFont ([Palette]::Text) 420 (140 + 26 * $i)))
+    $welcome.Controls.Add((New-Label $keys[$i][1] $script:UiFont ([Palette]::Muted) 560 (140 + 26 * $i)))
+}
+
+function Open-Project($p) {
+    if ($chkExternal.Checked) { Open-External @($p) -Tabs } else { [void](Open-InNewTab $p) }
+    Update-RecentOrder
+}
+
+# The Recent list is rebuilt on a zero-delay timer: it may be asked for from a click on one of its own
+# links, which mustn't be disposed while its click is still being handled.
+$welcomeTimer = New-Object System.Windows.Forms.Timer
+$welcomeTimer.Interval = 1
+$welcomeTimer.Add_Tick({ $this.Stop(); Build-Welcome })
+function Update-Welcome { $welcomeTimer.Stop(); $welcomeTimer.Start() }
+
+function Build-Welcome {
+    $recentHost.SuspendLayout()
+    foreach ($c in @($recentHost.Controls)) { $c.Dispose() }
+    $y = 0
+    foreach ($path in @($script:Config.recent)) {
+        if ($y -ge $RecentTop * 26) { break }
+        $p = $script:AllProjects | Where-Object { $_.Path -eq $path } | Select-Object -First 1
+        if (-not $p) { continue }
+        $l = New-Link $p.Name 0 $y $p { param($proj) Open-Project $proj }
+        $recentHost.Controls.Add($l)
+        $d = New-Label $p.Path $script:UiFont ([Palette]::Faint) ($l.PreferredWidth + 10) $y
+        $d.AutoSize = $false; $d.AutoEllipsis = $true
+        $d.Size = New-Object System.Drawing.Size([Math]::Max(10, $recentHost.Width - $d.Left), 20)
+        $recentHost.Controls.Add($d)
+        $y += 26
+    }
+    if ($y -eq 0) { $recentHost.Controls.Add((New-Label 'Projects you open show up here.' $script:UiFont ([Palette]::Muted) 0 0)) }
+    $recentHost.ResumeLayout()
+}
+
+# ---- side bar: one view at a time, chosen in the activity bar
+$sideBar = New-Object System.Windows.Forms.Panel
+$sideBar.Dock = 'Left'; $sideBar.Width = 280; $sideBar.BackColor = [Palette]::Surface
+$sw = [int]$script:Config.sidebar.width
+if ($sw -ge 170 -and $sw -le 900) { $sideBar.Width = $sw }
+
+# View title ("PROJECTS") with icon buttons on the right; the header's Tag is the button row.
+function New-SideHeader($title) {
+    $h = New-Object System.Windows.Forms.Panel
+    $h.Dock = 'Top'; $h.Height = 35; $h.BackColor = [Palette]::Surface; $h.Padding = '20,0,6,0'
+    $l = New-Object System.Windows.Forms.Label
+    $l.Dock = 'Fill'; $l.TextAlign = 'MiddleLeft'; $l.Text = $title.ToUpper()
+    $l.Font = $script:CapsFont; $l.ForeColor = [Palette]::Text
+    $acts = New-Object System.Windows.Forms.FlowLayoutPanel
+    $acts.Dock = 'Right'; $acts.AutoSize = $true; $acts.WrapContents = $false
+    $acts.Padding = '0,5,0,0'; $acts.BackColor = [Palette]::Surface
+    $h.Controls.AddRange(@($l, $acts))
+    $h.Tag = $acts
+    return $h
+}
+
+function New-SideAction($header, $glyph, $tip, $onClick) {
+    $b = New-Object GlyphButton
+    $b.Glyph = $glyph; $b.Margin = '0,0,0,0'
+    $script:Tip.SetToolTip($b, $tip)
+    $b.Add_Click($onClick)
+    $header.Tag.Controls.Add($b)
+    return $b
+}
+
+# -- Projects view
+$viewProjects = New-Object System.Windows.Forms.Panel
+$viewProjects.Dock = 'Fill'; $viewProjects.BackColor = [Palette]::Surface
+$hProj = New-SideHeader 'Projects'
+[void](New-SideAction $hProj 'Add' "Add a project folder$Ell" { Add-Project })
+[void](New-SideAction $hProj 'Folder' "Root folders$Ell (their subfolders are listed as projects; also brings back hidden projects)" { Show-RootsDialog })
+[void](New-SideAction $hProj 'Refresh' 'Rescan root folders (F5)' { Reload-Projects })
+[void](New-SideAction $hProj 'More' 'More actions' { $menu.Show($this, (New-Object System.Drawing.Point(0, $this.Height))) })
+
+$searchHost = New-Object System.Windows.Forms.Panel
+$searchHost.Dock = 'Top'; $searchHost.Height = 40; $searchHost.Padding = '12,0,12,8'; $searchHost.BackColor = [Palette]::Surface
+$searchWrap = New-SearchBox "Search projects$Ell" 200
+$searchWrap.Dock = 'Fill'
 $txtSearch = $searchWrap.Tag
-$hdr.Controls.AddRange(@($logo, $lblTitle, $lblSub, $searchWrap))
-$hdr.Dock = 'Top'
+$searchHost.Controls.Add($searchWrap)
 
-# toolbar
-$toolbar = New-Object System.Windows.Forms.FlowLayoutPanel
-$toolbar.Dock = 'Top'; $toolbar.Height = 48; $toolbar.Padding = '0,4,0,8'; $toolbar.WrapContents = $false
-
-$btnOpen    = New-Btn 'Open' -Primary
-$btnSide    = New-Btn 'Open side by side'
-$btnAdd     = New-Btn "Add project$Ell"
-$btnRoots   = New-Btn "Root folders$Ell"
-$btnRemove  = New-Btn 'Remove'
-$btnRefresh = New-Btn 'Refresh'
-$btnAdd.Margin = '20,0,8,0'
+$projFooter = New-Object System.Windows.Forms.FlowLayoutPanel
+$projFooter.Dock = 'Bottom'; $projFooter.Height = 46; $projFooter.Padding = '12,9,0,0'
+$projFooter.WrapContents = $false; $projFooter.BackColor = [Palette]::Surface
+$btnOpen = New-Btn 'Open' -Primary
+$btnSide = New-Btn 'Open side by side'
 $btnSide.Enabled = $false
 $script:Tip.SetToolTip($btnOpen, 'Open each selected project in its own tab (Enter)')
 $script:Tip.SetToolTip($btnSide, 'Open the selected projects together in one split tab (Ctrl+Enter)')
-$script:Tip.SetToolTip($btnAdd, 'Pin a single project folder')
-$script:Tip.SetToolTip($btnRoots, 'Folders whose subfolders are listed as projects; also brings back hidden projects')
-$script:Tip.SetToolTip($btnRemove, 'Remove the selected projects from the list (Del)')
-$script:Tip.SetToolTip($btnRefresh, 'Rescan root folders (F5)')
-$toolbar.Controls.AddRange(@($btnOpen, $btnSide, $btnAdd, $btnRoots, $btnRemove, $btnRefresh))
+$projFooter.Controls.AddRange(@($btnOpen, $btnSide))
 
-# project list (owner-drawn for the dark theme)
+# project list (owner-drawn): badge, name, source; a green dot marks an open session
 $lv = New-Object System.Windows.Forms.ListView
 $lv.Dock = 'Fill'
 $lv.View = 'Details'
@@ -2416,53 +2510,50 @@ $lv.MultiSelect = $true
 $lv.HideSelection = $false
 $lv.OwnerDraw = $true
 $lv.BorderStyle = 'None'
-$lv.HeaderStyle = 'Nonclickable'
-$lv.BackColor = [Palette]::Bg
+$lv.HeaderStyle = 'None'
+$lv.ShowItemToolTips = $true
+$lv.BackColor = [Palette]::Surface
 $lv.ForeColor = [Palette]::Text
-$lv.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'NonPublic, Instance').SetValue($lv, $true, $null)
+Enable-DoubleBuffer $lv
+Set-DarkScrollBars $lv
 $rowHeight = New-Object System.Windows.Forms.ImageList   # only sets the row height
-$rowHeight.ImageSize = New-Object System.Drawing.Size(1, 32)
+$rowHeight.ImageSize = New-Object System.Drawing.Size(1, 26)
 $lv.SmallImageList = $rowHeight
 [void]$lv.Columns.Add('Project', 240)
-[void]$lv.Columns.Add('Path', 500)
-[void]$lv.Columns.Add('Source', 150)
 
-function Fit-Columns {
-    $w = $lv.ClientSize.Width - $lv.Columns[0].Width - $lv.Columns[2].Width - 1
-    $lv.Columns[1].Width = [Math]::Max(120, $w)
-}
+function Fit-Columns { $lv.Columns[0].Width = [Math]::Max(60, $lv.ClientSize.Width - 1) }
 
-$lv.Add_DrawColumnHeader({
-    param($s, $e)
-    $b = $e.Bounds
-    $e.Graphics.FillRectangle($script:Brush.Surface, $b)
-    $pad = if ($e.ColumnIndex -eq 0) { 30 } else { 12 }   # line up with the names, which leave room for the status dot
-    $r = New-Object System.Drawing.Rectangle(($b.X + $pad), $b.Y, ($b.Width - $pad - 4), $b.Height)
-    [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $e.Header.Text.ToUpper(), $script:CapsFont, $r, [Palette]::Muted, $script:CellFormat)
-    $e.Graphics.DrawLine($script:BorderPen, $b.Left, $b.Bottom - 1, $b.Right, $b.Bottom - 1)
-})
 $lv.Add_DrawSubItem({
     param($s, $e)
+    if ($e.ColumnIndex -ne 0) { return }
     $b = $e.Bounds
-    $brush = if ($e.Item.Selected) { if ($lv.Focused) { $script:Brush.Selection } else { $script:Brush.SelectionDim } }
-             elseif ($e.ItemIndex -eq $script:HotRow) { $script:Brush.Raised }
-             else { $script:Brush.Bg }
-    $e.Graphics.FillRectangle($brush, $b)
-    $pad = 12
-    if ($e.ColumnIndex -eq 0) {
-        if ($e.Item.Selected) { $e.Graphics.FillRectangle($script:Brush.Accent, $b.X, $b.Y, 3, $b.Height) }
-        if ($script:OpenPaths.ContainsKey($e.Item.Tag.Path)) {
-            $e.Graphics.SmoothingMode = 'AntiAlias'
-            $e.Graphics.FillEllipse($script:Brush.Running, ($b.X + 13), ($b.Y + ($b.Height - 8) / 2), 8, 8)
-            $e.Graphics.SmoothingMode = 'None'
-        }
-        $pad = 30
+    $g = $e.Graphics
+    $p = $e.Item.Tag
+    $sel = $e.Item.Selected
+    $brush = if ($sel) { if ($lv.Focused) { $script:Brush.Selection } else { $script:Brush.SelectionDim } }
+             elseif ($e.ItemIndex -eq $script:HotRow) { $script:Brush.Hover }
+             else { $script:Brush.Surface }
+    $g.FillRectangle($brush, $b)
+    if ($sel -and $lv.Focused) { $g.DrawRectangle($script:FocusPen, $b.X, $b.Y, $b.Width - 1, $b.Height - 1) }
+    [Glyphs]::DrawAvatar($g, $p.Name, (New-Object System.Drawing.Rectangle(($b.X + 16), ($b.Y + 5), 16, 16)), [System.Drawing.Color]::Transparent, $false)
+    $right = 22   # room for the running dot
+    if ($script:OpenPaths.ContainsKey($p.Path)) {
+        $g.SmoothingMode = 'AntiAlias'
+        $g.FillEllipse($script:Brush.Running, ($b.Right - 16), ($b.Y + ($b.Height - 7) / 2), 7, 7)
+        $g.SmoothingMode = 'None'
     }
-    $font  = if ($e.ColumnIndex -eq 0) { $script:BoldFont } else { $script:UiFont }
-    $color = if ($e.ColumnIndex -eq 0) { [Palette]::Text } else { [Palette]::Muted }
-    $r = New-Object System.Drawing.Rectangle(($b.X + $pad), $b.Y, ($b.Width - $pad - 4), $b.Height)
-    [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $e.SubItem.Text, $font, $r, $color, $script:CellFormat)
-    if ($e.ItemIndex -eq $script:RecentEnd) { $e.Graphics.DrawLine($script:BorderPen, $b.Left, $b.Bottom - 1, $b.Right, $b.Bottom - 1) }
+    $nameX = $b.X + 40
+    $srcW = [System.Windows.Forms.TextRenderer]::MeasureText($p.Source, $script:SmallFont).Width
+    $showSrc = ($b.Right - $right - $srcW - $nameX) -gt 90   # only when the name keeps enough room
+    $nameW = $b.Right - $right - $nameX - $(if ($showSrc) { $srcW + 6 } else { 0 })
+    $nameColor = if ($sel -and $lv.Focused) { [Palette]::TextBright } else { [Palette]::Text }
+    [System.Windows.Forms.TextRenderer]::DrawText($g, $p.Name, $script:UiFont,
+        (New-Object System.Drawing.Rectangle($nameX, $b.Y, $nameW, $b.Height)), $nameColor, $script:CellFormat)
+    if ($showSrc) {
+        [System.Windows.Forms.TextRenderer]::DrawText($g, $p.Source, $script:SmallFont,
+            (New-Object System.Drawing.Rectangle(($b.Right - $right - $srcW), $b.Y, $srcW, $b.Height)), [Palette]::Faint, $script:CellFormat)
+    }
+    if ($e.ItemIndex -eq $script:RecentEnd) { $g.DrawLine($script:BorderPen, $b.Left + 12, $b.Bottom - 1, $b.Right - 12, $b.Bottom - 1) }
 })
 # hover highlight
 $script:HotRow = -1
@@ -2485,64 +2576,265 @@ $lv.Add_LostFocus({ $lv.Invalidate() })
 $lv.Add_ClientSizeChanged({ Fit-Columns })
 $lv.Add_SelectedIndexChanged({ $btnSide.Enabled = (@($lv.SelectedItems).Count -ge 2) })
 
-# footer: status + options
-$footer = New-Object System.Windows.Forms.Panel
-$footer.Dock = 'Bottom'; $footer.Height = 38
+$viewProjects.Controls.AddRange(@($lv, $projFooter, $searchHost, $hProj))
+
+# -- Open sessions view: every pane of every tab; a click goes to it
+$viewSessions = New-Object System.Windows.Forms.Panel
+$viewSessions.Dock = 'Fill'; $viewSessions.BackColor = [Palette]::Surface
+$hSess = New-SideHeader 'Open sessions'
+[void](New-SideAction $hSess 'Add' 'Open a project in a new tab (Ctrl+T)' {
+    $p = Pick-Project 'Open in new tab' $null
+    if ($p) { Open-Project $p }
+})
+$sessEmpty = New-Object System.Windows.Forms.Label
+$sessEmpty.Dock = 'Top'; $sessEmpty.Height = 48; $sessEmpty.Padding = '20,6,12,0'
+$sessEmpty.ForeColor = [Palette]::Muted
+$sessEmpty.Text = 'No open sessions. Open a project from the Projects view.'
+$sessList = New-Object System.Windows.Forms.ListBox
+$sessList.Dock = 'Fill'; $sessList.BorderStyle = 'None'; $sessList.IntegralHeight = $false
+$sessList.DrawMode = 'OwnerDrawFixed'; $sessList.ItemHeight = 26; $sessList.SelectionMode = 'None'
+$sessList.BackColor = [Palette]::Surface; $sessList.ForeColor = [Palette]::Text
+Enable-DoubleBuffer $sessList
+Set-DarkScrollBars $sessList
+$script:SessHot = -1
+
+function Update-SessionList {
+    $sessList.BeginUpdate()
+    $sessList.Items.Clear()
+    $tabs = @(Get-SessionTabs)
+    for ($i = 0; $i -lt $tabs.Count; $i++) {
+        $t = $tabs[$i]
+        $grouped = $t.Panes.Count -gt 1
+        if ($grouped) { [void]$sessList.Items.Add([pscustomobject]@{ Tab = $t; Pane = $null; Indent = $false; Label = "Tab $($i + 2)  $Mid  $($t.Panes.Count) panes" }) }
+        foreach ($p in $t.Panes) { [void]$sessList.Items.Add([pscustomobject]@{ Tab = $t; Pane = $p; Indent = $grouped; Label = '' }) }
+    }
+    $sessList.EndUpdate()
+    $n = @(Get-AllPanes).Count
+    $sessEmpty.Visible = ($n -eq 0)
+    $actSessions.Badge = $n
+}
+
+$sessList.Add_DrawItem({
+    param($s, $e)
+    if ($e.Index -lt 0 -or $e.Index -ge $s.Items.Count) { return }
+    $it = $s.Items[$e.Index]
+    $b = $e.Bounds
+    $g = $e.Graphics
+    $cur = Get-SelectedTab
+    $active = $it.Pane -and $it.Tab -eq $cur -and (Get-ActivePane $cur) -eq $it.Pane
+    $g.FillRectangle($(if ($active) { $script:Brush.SelectionDim } elseif ($e.Index -eq $script:SessHot) { $script:Brush.Hover } else { $script:Brush.Surface }), $b)
+    if (-not $it.Pane) {
+        $r = New-Object System.Drawing.Rectangle(($b.X + 20), $b.Y, ($b.Width - 26), $b.Height)
+        [System.Windows.Forms.TextRenderer]::DrawText($g, $it.Label.ToUpper(), $script:CapsFont, $r, [Palette]::Muted, $script:CellFormat)
+        return
+    }
+    $x = $b.X + $(if ($it.Indent) { 30 } else { 16 })
+    [Glyphs]::DrawAvatar($g, $it.Pane.Project.Name, (New-Object System.Drawing.Rectangle($x, ($b.Y + 5), 16, 16)), [System.Drawing.Color]::Transparent, $false)
+    $state = if ($it.Pane.Closing) { "closing$Ell" } elseif ($it.Pane.Hwnd -eq [IntPtr]::Zero) { "starting$Ell" } else { '' }
+    $stateW = if ($state) { [System.Windows.Forms.TextRenderer]::MeasureText($state, $script:SmallFont).Width } else { 0 }
+    $r = New-Object System.Drawing.Rectangle(($x + 24), $b.Y, ($b.Right - $x - 24 - $stateW - 12), $b.Height)
+    [System.Windows.Forms.TextRenderer]::DrawText($g, $it.Pane.Project.Name, $script:UiFont, $r, $(if ($active) { [Palette]::TextBright } else { [Palette]::Text }), $script:CellFormat)
+    if ($state) {
+        $r = New-Object System.Drawing.Rectangle(($b.Right - $stateW - 10), $b.Y, $stateW, $b.Height)
+        [System.Windows.Forms.TextRenderer]::DrawText($g, $state, $script:SmallFont, $r, [Palette]::Faint, $script:CellFormat)
+    }
+})
+$sessList.Add_MouseMove({
+    param($s, $e)
+    $i = $s.IndexFromPoint($e.Location)
+    if ($i -ge $s.Items.Count) { $i = -1 }
+    if ($i -ne $script:SessHot) { $script:SessHot = $i; $s.Invalidate() }
+})
+$sessList.Add_MouseLeave({ $script:SessHot = -1; $this.Invalidate() })
+$sessList.Add_MouseUp({
+    param($s, $e)
+    $i = $s.IndexFromPoint($e.Location)
+    if ($i -lt 0 -or $i -ge $s.Items.Count) { return }
+    $it = $s.Items[$i]
+    if ($e.Button -eq 'Left') {
+        Select-Tab $it.Tab
+        if ($it.Pane) { Set-ActivePane $it.Pane $true }
+    } elseif ($e.Button -eq 'Right') {
+        if ($it.Pane) { $s.Tag = $it.Pane; $paneMenu.Show($s, $e.Location) }   # the pane menu reads its pane from Tag
+        else { $script:MenuTab = $it.Tab; $tabMenu.Show($s, $e.Location) }
+    }
+})
+$viewSessions.Controls.AddRange(@($sessList, $sessEmpty, $hSess))
+
+# -- Settings view: each option with a line saying what it does
+$viewSettings = New-Object System.Windows.Forms.Panel
+$viewSettings.Dock = 'Fill'; $viewSettings.BackColor = [Palette]::Surface
+$hSet = New-SideHeader 'Settings'
+$setBody = New-Object System.Windows.Forms.Panel
+$setBody.Dock = 'Fill'; $setBody.AutoScroll = $true; $setBody.BackColor = [Palette]::Surface
+Enable-DoubleBuffer $setBody
+Set-DarkScrollBars $setBody
+
+function New-SettingGroup($title) {
+    $row = New-Object System.Windows.Forms.Panel
+    $row.Dock = 'Top'; $row.Height = 40; $row.BackColor = [Palette]::Surface
+    $row.Controls.Add((New-Label $title $script:BoldFont ([Palette]::TextBright) 18 16))
+    return $row
+}
+
+function New-SettingRow($chk, $desc) {
+    $row = New-Object System.Windows.Forms.Panel
+    $row.Dock = 'Top'; $row.Height = 60; $row.BackColor = [Palette]::Surface
+    $chk.Location = New-Object System.Drawing.Point(20, 8)
+    $chk.ForeColor = [Palette]::Text
+    $d = New-Label $desc $script:SmallFont ([Palette]::Muted) 48 32
+    $row.Controls.AddRange(@($chk, $d))
+    $row.Tag = $d
+    $row.Add_Resize({
+        $l = $this.Tag
+        $l.MaximumSize = New-Object System.Drawing.Size([Math]::Max(80, $this.Width - 64), 0)
+        $h = $l.Bottom + 10
+        if ($this.Height -ne $h) { $this.Height = $h }
+    })
+    return $row
+}
+
+$chkReopen   = New-Check 'Reopen tabs' ([bool]$script:Config.reopen)
+$chkContinue = New-Check 'Resume last chat' ([bool]$script:Config.continue)
+$chkRemote   = New-Check 'Remote Control' ([bool]$script:Config.remote)
+$chkRun      = New-Check 'Run on open' ([bool]$script:Config.autorun)
+$chkExternal = New-Check 'External terminal' ([bool]$script:Config.external)
+$chkGlass    = New-Check 'Glass window' ([bool]$script:Config.glass)
+$script:StartupCmd = Get-StartWithWindows
+$chkStartup  = New-Check 'Start with Windows' ([bool]$script:StartupCmd)
+
+$btnRoots2 = New-Btn "Root folders$Ell"
+$btnAdd2   = New-Btn "Add project$Ell"
+$btnRoots2.Add_Click({ Show-RootsDialog })
+$btnAdd2.Add_Click({ Add-Project })
+$projBtns = New-Object System.Windows.Forms.FlowLayoutPanel
+$projBtns.Dock = 'Top'; $projBtns.Height = 44; $projBtns.Padding = '20,8,0,0'
+$projBtns.WrapContents = $false; $projBtns.BackColor = [Palette]::Surface
+$projBtns.Controls.AddRange(@($btnRoots2, $btnAdd2))
+
+$settingRows = @(
+    (New-SettingGroup 'Sessions'),
+    (New-SettingRow $chkContinue 'Continue the most recent conversation in each project (claude --continue).'),
+    (New-SettingRow $chkRemote 'Start every session with Remote Control on (claude --remote-control <project>), so you can reach it from the Claude app.'),
+    (New-SettingRow $chkRun "Send /run as each session's first prompt, so Claude starts the project's app as it opens."),
+    (New-SettingRow $chkExternal 'Open projects in Windows Terminal instead of inside the launcher.'),
+    (New-SettingGroup 'Window'),
+    (New-SettingRow $chkStartup 'Open Agent Tabs when you sign in to Windows. With Reopen tabs and Remote Control on, your sessions come back and show up in the Claude app.'),
+    (New-SettingRow $chkReopen 'Reopen the tabs and split layout you had open when the launcher was last closed.'),
+    (New-SettingRow $chkGlass 'Make the whole window slightly see-through (consoles included).'),
+    (New-SettingGroup 'Projects'),
+    $projBtns
+)
+for ($i = $settingRows.Count - 1; $i -ge 0; $i--) { $setBody.Controls.Add($settingRows[$i]) }   # docked Top: the last added is the top one
+$viewSettings.Controls.AddRange(@($setBody, $hSet))
+
+$sideBar.Controls.AddRange(@($viewProjects, $viewSessions, $viewSettings))
+
+# sash between the side bar and the editor: drag to resize; lights up on hover
+$sash = New-Object System.Windows.Forms.Splitter
+$sash.Dock = 'Left'; $sash.Width = 4; $sash.MinSize = 170; $sash.MinExtra = 360
+$sash.BackColor = [Palette]::Surface
+$sash.Add_Paint({
+    param($s, $e)
+    if ($s.Tag) { $e.Graphics.FillRectangle($script:Brush.Accent, $s.ClientRectangle) }
+    else { $e.Graphics.DrawLine($script:BorderPen, $s.Width - 1, 0, $s.Width - 1, $s.Height) }
+})
+$sash.Add_MouseEnter({ $this.Tag = $true; $this.Invalidate() })
+$sash.Add_MouseLeave({ $this.Tag = $false; $this.Invalidate() })
+$sash.Add_SplitterMoved({ $script:SavePending = $true })
+
+# ---- activity bar: picks the side bar's view; clicking the current one hides the side bar
+$activityBar = New-Object System.Windows.Forms.Panel
+$activityBar.Dock = 'Left'; $activityBar.Width = 48; $activityBar.BackColor = [Palette]::Surface
+$actEdge = New-Object System.Windows.Forms.Panel
+$actEdge.Dock = 'Right'; $actEdge.Width = 1; $actEdge.BackColor = [Palette]::Border
+
+function New-Activity($glyph, $tip, $view) {
+    $a = New-Object ActivityButton
+    $a.Glyph = $glyph; $a.Tag = $view; $a.Dock = 'Top'; $a.Height = 48
+    $script:Tip.SetToolTip($a, $tip)
+    $a.Add_Click({ Show-SideView $this.Tag -Toggle })
+    return $a
+}
+$actProjects = New-Activity 'Files' 'Projects (Ctrl+Shift+E)' 'projects'
+$actSessions = New-Activity 'Terminal' 'Open sessions' 'sessions'
+$actSettings = New-Activity 'Gear' 'Settings' 'settings'
+$actSettings.Dock = 'Bottom'
+$activityBar.Controls.AddRange(@($actSettings, $actSessions, $actProjects, $actEdge))
+$script:Activities = @($actProjects, $actSessions, $actSettings)
+
+$script:SideView = 'projects'
+function Show-SideView($name, [switch]$Toggle) {
+    if ($Toggle -and $sideBar.Visible -and $script:SideView -eq $name) { Set-SideBarVisible $false; return }
+    $script:SideView = $name
+    $viewProjects.Visible = ($name -eq 'projects')
+    $viewSessions.Visible = ($name -eq 'sessions')
+    $viewSettings.Visible = ($name -eq 'settings')
+    Set-SideBarVisible $true
+    if ($name -eq 'projects') { [void]$txtSearch.Focus() }
+}
+
+function Set-SideBarVisible($on) {
+    $sideBar.Visible = $on
+    $sash.Visible = $on
+    foreach ($a in $script:Activities) { $a.Selected = ($on -and $a.Tag -eq $script:SideView) }
+    $script:SavePending = $true
+}
+
+# ---- status bar: status text on the left; session count and session options on the right
+$statusBar = New-Object System.Windows.Forms.Panel
+$statusBar.Dock = 'Bottom'; $statusBar.Height = 24; $statusBar.BackColor = [Palette]::StatusBar
 
 $lblStatus = New-Object System.Windows.Forms.Label
 $lblStatus.Dock = 'Fill'; $lblStatus.TextAlign = 'MiddleLeft'; $lblStatus.AutoEllipsis = $true
-$lblStatus.ForeColor = [Palette]::Muted
+$lblStatus.Padding = '8,0,0,0'; $lblStatus.ForeColor = [System.Drawing.Color]::White
+$lblStatus.BackColor = [System.Drawing.Color]::Transparent
 
-$opts = New-Object System.Windows.Forms.FlowLayoutPanel
-$opts.Dock = 'Right'; $opts.AutoSize = $true; $opts.WrapContents = $false; $opts.Padding = '0,8,0,0'
-$chkReopen   = New-Check 'Reopen tabs' ([bool]$script:Config.reopen)
-$script:Tip.SetToolTip($chkReopen, 'Reopen the tabs and split layout you had open when the launcher was last closed')
-$chkContinue = New-Check 'Resume last chat' ([bool]$script:Config.continue)
-$script:Tip.SetToolTip($chkContinue, 'Continue the most recent conversation in each project (claude --continue)')
-$chkRemote   = New-Check 'Remote Control' ([bool]$script:Config.remote)
-$chkExternal = New-Check 'External terminal' ([bool]$script:Config.external)
-$script:Tip.SetToolTip($chkExternal, 'Open projects in Windows Terminal instead of inside the launcher')
-$chkGlass    = New-Check 'Glass window' ([bool]$script:Config.glass)
-$script:Tip.SetToolTip($chkGlass, 'Make the whole window slightly see-through (consoles included)')
-$script:Tip.SetToolTip($chkRemote, 'Start every session with Remote Control on (claude --remote-control <project>)')
-$script:StartupCmd = Get-StartWithWindows
-$chkStartup  = New-Check 'Start with Windows' ([bool]$script:StartupCmd)
-$script:Tip.SetToolTip($chkStartup, 'Open Agent Tabs when you sign in to Windows. With Reopen tabs and Remote Control on, your sessions come back and show up in the Claude app.')
-$chkRun      = New-Check 'Run on open' ([bool]$script:Config.autorun)
-$script:Tip.SetToolTip($chkRun, "Start each session with /run, so Claude launches the project's app as it opens")
-$opts.Controls.AddRange(@($chkStartup, $chkReopen, $chkContinue, $chkRemote, $chkRun, $chkExternal, $chkGlass))
-
-$footer.Controls.Add($lblStatus)
-$footer.Controls.Add($opts)
-
-$listFrame = New-BorderFrame $lv
-$listFrame.BackColor = [System.Drawing.Color]::FromArgb(56, 70, 100)   # lighter glass edge around the list
-$homePanel.Controls.AddRange(@($listFrame, $toolbar, $hdr, $footer))
-
-# Glass look: the home screen paints the glow backdrop and its chrome is transparent, so the glow
-# shows through behind the title, buttons and switches.
-function Enable-DoubleBuffer($c) {
-    $c.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'NonPublic, Instance').SetValue($c, $true, $null)
+function New-StatusItem($tip, $onClick) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.Dock = 'Right'; $l.TextAlign = 'MiddleCenter'; $l.Cursor = 'Hand'
+    $l.ForeColor = [System.Drawing.Color]::White; $l.BackColor = [System.Drawing.Color]::Transparent
+    $l.Add_MouseEnter({ $this.BackColor = [System.Drawing.Color]::FromArgb(40, 255, 255, 255) })
+    $l.Add_MouseLeave({ $this.BackColor = [System.Drawing.Color]::Transparent })
+    $script:Tip.SetToolTip($l, $tip)
+    $l.Add_Click($onClick)
+    return $l
 }
-$homePanel.Add_Paint({ param($s, $e) [Glyphs]::Backdrop($e.Graphics, $s.ClientRectangle) })
-$homePanel.Add_Resize({ $this.Invalidate($true) })
-foreach ($c in @($homePanel, $hdr, $toolbar, $footer, $opts)) { Enable-DoubleBuffer $c }
-foreach ($c in @($hdr, $toolbar, $footer, $opts, $logo, $lblTitle, $lblSub, $lblStatus)) { $c.BackColor = [System.Drawing.Color]::Transparent }
+$lblModes    = New-StatusItem 'Session options - click to change them' { Show-SideView 'settings' }
+$lblSessions = New-StatusItem 'Open sessions' { Show-SideView 'sessions' }
+$statusBar.Controls.AddRange(@($lblStatus, $lblModes, $lblSessions))
+
+function Update-StatusItems {
+    $n = @(Get-AllPanes).Count
+    $lblSessions.Text = if ($n -eq 1) { '1 session' } elseif ($n -gt 1) { "$n sessions" } else { 'No sessions' }
+    $on = @()
+    if ($chkContinue.Checked) { $on += 'Resume' }
+    if ($chkRemote.Checked)   { $on += 'Remote Control' }
+    if ($chkRun.Checked)      { $on += '/run' }
+    if ($chkExternal.Checked) { $on += 'External terminal' }
+    $lblModes.Text = if ($on.Count -gt 0) { $on -join "  $Mid  " } else { 'Default options' }
+    foreach ($l in @($lblSessions, $lblModes)) { $l.Width = [System.Windows.Forms.TextRenderer]::MeasureText($l.Text, $l.Font).Width + 18 }
+}
+
+# ---- assemble: docked from the last control added inwards
+$form.Controls.AddRange(@($editor, $sash, $sideBar, $activityBar, $statusBar))
 
 $homeTab = [pscustomobject]@{
     IsHome = $true; Body = $homePanel; Active = $null
     Panes  = (New-Object System.Collections.Generic.List[object])
     Strip  = (New-Object StripTab)
 }
-$homeTab.Strip.Text = 'Projects'; $homeTab.Strip.Closable = $false; $homeTab.Strip.ToolTip = 'All projects'
+$homeTab.Strip.Text = 'Welcome'; $homeTab.Strip.Closable = $false; $homeTab.Strip.ToolTip = 'Start, recent projects and shortcuts'
 $homeTab.Strip.Home = $true
 $homeTab.Strip.Tag = $homeTab
 $strip.Tabs.Add($homeTab.Strip)
 $script:LastTab = $null
-
 $content.Controls.Add($homePanel)
-$form.Controls.Add($content)
-$form.Controls.Add($strip)
+
+# side bar as it was left last time
+$sv = [string]$script:Config.sidebar.view
+Show-SideView $(if ($sv -in 'projects', 'sessions', 'settings') { $sv } else { 'projects' })
+if ($script:Config.sidebar.hidden) { Set-SideBarVisible $false }
 
 # right-click menu on the project list
 $menu = New-Menu
@@ -2663,21 +2955,17 @@ $dockTimer.Add_Tick({ Update-PendingConsoles })
 # events
 $btnOpen.Add_Click({ Open-Selected })
 $btnSide.Add_Click({ Open-SideBySide })
-$btnAdd.Add_Click({ Add-Project })
-$btnRoots.Add_Click({ Show-RootsDialog })
-$btnRemove.Add_Click({ Remove-Selected })
-$btnRefresh.Add_Click({ Reload-Projects })
 $chkReopen.Add_CheckedChanged({ Save-Config })
-$chkContinue.Add_CheckedChanged({ Save-Config })
-$chkRemote.Add_CheckedChanged({ Save-Config })
-$chkRun.Add_CheckedChanged({ Save-Config })
+$chkContinue.Add_CheckedChanged({ Save-Config; Update-StatusItems })
+$chkRemote.Add_CheckedChanged({ Save-Config; Update-StatusItems })
+$chkRun.Add_CheckedChanged({ Save-Config; Update-StatusItems })
 $chkStartup.Add_CheckedChanged({
     try { Set-StartWithWindows $chkStartup.Checked }
     catch { $lblStatus.Text = "Couldn't change Start with Windows: $_" }
 })
 # keep the entry pointing at this copy, in case the exe was moved since it was switched on
 if ($script:StartupCmd -and $script:StartupCmd -ne (Get-StartupCommand)) { try { Set-StartWithWindows $true } catch { } }
-$chkExternal.Add_CheckedChanged({ Save-Config })
+$chkExternal.Add_CheckedChanged({ Save-Config; Update-StatusItems })
 $GlassOpacity = 0.94   # lower = more see-through (consoles too)
 function Set-GlassWindow { $form.Opacity = if ($chkGlass.Checked) { $GlassOpacity } else { 1.0 } }
 $chkGlass.Add_CheckedChanged({ Set-GlassWindow; Save-Config })
@@ -2696,7 +2984,15 @@ $form.Add_KeyDown({
         if ($p) { [void](Open-InNewTab $p) }
         return
     }
-    if (-not $tab.IsHome) { return }
+    if ($e.Control -and $e.KeyCode -eq 'B') {   # show / hide the side bar
+        $e.SuppressKeyPress = $true
+        if ($sideBar.Visible) { Set-SideBarVisible $false } else { Show-SideView $script:SideView }
+        return
+    }
+    if ($e.Control -and $e.Shift -and $e.KeyCode -eq 'E') { $e.SuppressKeyPress = $true; Show-SideView 'projects'; return }
+    # the project list's keys: while it (or its search box) has focus, or on the Welcome tab
+    $inList = $viewProjects.ContainsFocus -or ($tab.IsHome -and -not $sideBar.ContainsFocus)
+    if (-not $inList -or -not $viewProjects.Visible -or -not $sideBar.Visible) { return }
     switch ($e.KeyCode) {
         'Enter'  { if ($e.Control) { Open-SideBySide } else { Open-Selected }; $e.SuppressKeyPress = $true }
         'Escape' { $txtSearch.Clear(); [void]$txtSearch.Focus() }
@@ -2715,6 +3011,9 @@ $form.Add_Shown({
     [OpenPipe]::Serve($form, [Func[string, string]]{ param($req) [string](@(Invoke-OpenRequest $req)[-1]) })
     Reload-Projects
     Fit-Columns
+    Center-Welcome
+    Update-SessionList
+    Update-StatusItems
     Select-Tab $homeTab
     if (-not $script:HasWT -and $chkExternal.Checked) {
         $lblStatus.Text = 'Windows Terminal (wt.exe) not found - projects will open in separate cmd windows.'
