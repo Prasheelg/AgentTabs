@@ -72,9 +72,12 @@ Each pane's header has buttons to split right or split down, and a **...** menu 
 With **Chat view** on (the default), sessions open as a chat like the Claude app: your messages in bubbles,
 Claude's replies as formatted text with code blocks, and tool use folded into lines such as "Ran a command, edited
 2 files" that you can click to see the details. When Claude needs permission, the chat shows a card with
-**Allow**, **Always allow** and **Deny**.
+**Allow**, **Always allow** and **Deny**. When Claude asks you a question, the chat shows its options to pick
+from (one or several, as the question allows) and a box for your own answer; **Skip** declines to answer.
 
 - **Enter** sends and **Shift+Enter** starts a new line. Type **/** for a list of commands.
+- Paste an image (**Ctrl+V**, e.g. a screenshot or a copied image file) or drop image files on the message box to
+  attach them, up to 10 per message. Large images are scaled down to 2000 px on the longest side.
 - While Claude works, the send button turns into a stop button; **Esc** also stops it.
 - Below the box are the model and the permission mode (Ask before edits, Edit automatically, Plan mode or Auto mode). Click the mode to change it.
 - Right-click a message to copy it, or use the **Copy** button on a code block.

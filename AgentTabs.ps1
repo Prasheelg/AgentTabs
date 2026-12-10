@@ -1119,6 +1119,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -1129,6 +1130,16 @@ using System.Windows.Forms;
 
 // Chat view: a Claude-app style conversation driven by "claude -p" in stream-json mode.
 // C# 5 only (Windows PowerShell compiles this with the .NET Framework compiler).
+
+public static class ChatNative {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+    // Grey placeholder text in a single-line TextBox.
+    public static void CueBanner(TextBox box, string text) {
+        if (box.IsHandleCreated) SendMessage(box.Handle, 0x1501, (IntPtr)1, text);
+        else box.HandleCreated += (s, e) => SendMessage(box.Handle, 0x1501, (IntPtr)1, text);
+    }
+}
 
 public static class ChatColors {
     public static readonly Color Bg           = Color.FromArgb(31, 31, 31);
@@ -2004,28 +2015,69 @@ public class AssistantBlock : ChatBlock {
 public class UserBlock : ChatBlock {
     readonly ChatText text;
     readonly string raw;
+    readonly List<ChatImage> images;
+    readonly List<Rectangle> tiles = new List<Rectangle>();
     Rectangle bubble;
-    public UserBlock(string message) {
+    const int ImgH = 110, Gap = 6;
+    public UserBlock(string message) : this(message, null) { }
+    public UserBlock(string message, List<ChatImage> images) {
         raw = (message ?? "").Replace("\r\n", "\n").TrimEnd('\n');
+        this.images = images ?? new List<ChatImage>();
         text = NewText(ChatColors.Bubble);
         text.SetContent(Md.PlainRtf(raw, 6, Md.BodyFs), null);
+        text.Visible = raw.Length > 0 || this.images.Count == 0;
         TopGap = 26;
     }
+    // Images first, in rows aligned to the right; returns the height they take.
+    int ArrangeImages(int width) {
+        tiles.Clear();
+        if (images.Count == 0) return 0;
+        int max = Math.Max(60, (int)(width * 0.82));
+        var rows = new List<List<Size>>();
+        var row = new List<Size>();
+        int rw = 0;
+        foreach (var im in images) {
+            Size s = im.SizeAt(ImgH);
+            if (s.Width > max) s.Width = max;
+            if (row.Count > 0 && rw + Gap + s.Width > max) { rows.Add(row); row = new List<Size>(); rw = 0; }
+            rw += (row.Count > 0 ? Gap : 0) + s.Width;
+            row.Add(s);
+        }
+        rows.Add(row);
+        int y = 0;
+        foreach (var r in rows) {
+            int total = 0;
+            foreach (var s in r) total += s.Width;
+            total += Gap * (r.Count - 1);
+            int x = width - total;
+            foreach (var s in r) { tiles.Add(new Rectangle(x, y, s.Width, ImgH)); x += s.Width + Gap; }
+            y += ImgH + Gap;
+        }
+        return y - Gap;
+    }
     public override int Arrange(int width) {
+        int top = ArrangeImages(width);
+        if (!text.Visible) { bubble = Rectangle.Empty; Invalidate(); return top + 1; }
+        if (top > 0) top += 8;
         int max = Math.Max(60, (int)(width * 0.82) - 36);
         Size need = TextRenderer.MeasureText(raw.Length == 0 ? " " : raw, ChatFonts.Body, new Size(max, int.MaxValue),
             TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.TextBoxControl);
         int tw = Math.Min(max, need.Width + 8);
         int bw = tw + 36;
-        text.Location = new Point(width - bw + 18, 11);
+        text.Location = new Point(width - bw + 18, top + 11);
         text.Fit(tw);
-        bubble = new Rectangle(width - bw, 0, bw, text.Height + 22);
+        bubble = new Rectangle(width - bw, top, bw, text.Height + 22);
         Invalidate();
-        return bubble.Height + 1;
+        return bubble.Bottom + 1;
     }
     protected override void OnPaint(PaintEventArgs e) {
         e.Graphics.Clear(ChatColors.Bg);
-        ChatDraw.Box(e.Graphics, bubble, 16, ChatColors.Bubble, Color.Empty);
+        for (int i = 0; i < tiles.Count && i < images.Count; i++) images[i].Draw(e.Graphics, tiles[i]);
+        if (!bubble.IsEmpty) ChatDraw.Box(e.Graphics, bubble, 16, ChatColors.Bubble, Color.Empty);
+    }
+    protected override void Dispose(bool disposing) {
+        if (disposing) foreach (var im in images) im.Dispose();
+        base.Dispose(disposing);
     }
 }
 
@@ -2078,6 +2130,13 @@ public static class ToolText {
             case "Task": case "Agent": return J.S(input, "description") ?? J.S(input, "prompt") ?? "";
             case "Skill": return J.S(input, "skill") ?? "";
             case "ExitPlanMode": return Lines(J.S(input, "plan"), maxLines, 300);
+            case "AskUserQuestion": {
+                var qs = J.L(input, "questions");
+                if (qs == null) break;
+                var sb = new StringBuilder();
+                foreach (object q in qs) sb.Append(J.S(q, "question")).Append('\n');
+                return Lines(sb.ToString().TrimEnd('\n'), maxLines, 300);
+            }
         }
         s = J.Write(input);
         return s.Length > 300 ? s.Substring(0, 300) + "\u2026" : s;
@@ -2252,9 +2311,16 @@ public class PermissionEventArgs : EventArgs {
     public PermissionEventArgs(string choice) { Choice = choice; }
 }
 
+// A request from claude that waits on the user: a permission card or a question.
+public abstract class RequestBlock : ChatBlock {
+    public string RequestId { get; protected set; }
+    public abstract bool Pending { get; }
+    public abstract void Cancel();
+}
+
 // "Allow Claude to run this command?" with Allow / Always allow / Deny. Shrinks to one line once answered.
-public class PermissionBlock : ChatBlock {
-    public readonly string RequestId, Tool;
+public class PermissionBlock : RequestBlock {
+    public readonly string Tool;
     public readonly Dictionary<string, object> Input;
     public readonly List<object> Suggestions;
     public event EventHandler<PermissionEventArgs> Decided;
@@ -2311,7 +2377,7 @@ public class PermissionBlock : ChatBlock {
         if (Decided != null) Decided(this, new PermissionEventArgs(choice));
     }
 
-    public void Cancel() {
+    public override void Cancel() {
         if (outcome != null) return;
         outcome = "No longer needed: " + action;
         Close();
@@ -2326,7 +2392,7 @@ public class PermissionBlock : ChatBlock {
         Changed();
     }
 
-    public bool Pending { get { return outcome == null; } }
+    public override bool Pending { get { return outcome == null; } }
 
     public override int Arrange(int width) {
         if (outcome != null) return 24;
@@ -2350,6 +2416,244 @@ public class PermissionBlock : ChatBlock {
         ChatDraw.Box(g, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 12, ChatColors.Box, ChatColors.BoxBorderLit);
         TextRenderer.DrawText(g, title, ChatFonts.Bold, new Rectangle(Pad, Pad, Width - 2 * Pad, 24), ChatColors.Bright,
             TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+    }
+}
+
+// One choice in a QuestionBlock: a radio or check mark, the label and its description.
+public class OptionRow : Control {
+    public readonly string Label, Description;
+    public readonly bool Multi;
+    bool selected, hot;
+    const int TextX = 38;
+    const TextFormatFlags Wrap = TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.TextBoxControl;
+    public OptionRow(string label, string description, bool multi) {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.Selectable, false);
+        BackColor = ChatColors.Box;
+        Label = label ?? ""; Description = description ?? ""; Multi = multi;
+        Cursor = Cursors.Hand;
+    }
+    public bool Selected { get { return selected; } set { if (selected != value) { selected = value; Invalidate(); } } }
+    int LabelHeight(int tw) { return TextRenderer.MeasureText(Label.Length == 0 ? " " : Label, ChatFonts.Bold, new Size(tw, int.MaxValue), Wrap).Height; }
+    public int Measure(int width) {
+        int tw = Math.Max(40, width - TextX - 12);
+        int h = 10 + LabelHeight(tw);
+        if (Description.Length > 0) h += 2 + TextRenderer.MeasureText(Description, ChatFonts.Small, new Size(tw, int.MaxValue), Wrap).Height;
+        return Math.Max(40, h + 10);
+    }
+    protected override void OnMouseEnter(EventArgs e) { hot = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { hot = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        g.Clear(BackColor);
+        Color border = selected ? ChatColors.Accent : hot ? ChatColors.BoxBorderLit : ChatColors.BoxBorder;
+        ChatDraw.Box(g, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 8, hot || selected ? ChatColors.Hover : Color.Empty, border);
+        int tw = Math.Max(40, Width - TextX - 12);
+        int lh = LabelHeight(tw);
+        float my = 10 + Math.Min(lh, ChatFonts.Bold.Height) / 2f;
+        var mark = new RectangleF(14, my - 7, 14, 14);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var p = new Pen(selected ? ChatColors.Accent : ChatColors.Muted, 1.4f)) {
+            if (Multi) {
+                using (var path = ChatDraw.Round(mark, 3)) {
+                    if (selected) using (var b = new SolidBrush(ChatColors.Accent)) g.FillPath(b, path);
+                    g.DrawPath(p, path);
+                }
+                if (selected) using (var w = new Pen(Color.White, 1.8f)) {
+                    w.StartCap = LineCap.Round; w.EndCap = LineCap.Round; w.LineJoin = LineJoin.Round;
+                    g.DrawLines(w, new[] { new PointF(mark.X + 3.5f, my), new PointF(mark.X + 6, my + 3), new PointF(mark.X + 10.5f, my - 3) });
+                }
+            } else {
+                g.DrawEllipse(p, mark);
+                if (selected) using (var b = new SolidBrush(ChatColors.Accent)) g.FillEllipse(b, mark.X + 3.5f, mark.Y + 3.5f, 7, 7);
+            }
+        }
+        TextRenderer.DrawText(g, Label, ChatFonts.Bold, new Rectangle(TextX, 10, tw, lh), ChatColors.Bright, Wrap);
+        if (Description.Length > 0)
+            TextRenderer.DrawText(g, Description, ChatFonts.Small, new Rectangle(TextX, 12 + lh, tw, Height - 12 - lh), ChatColors.Muted, Wrap);
+    }
+}
+
+public class QuestionEventArgs : EventArgs {
+    public readonly Dictionary<string, object> Answers;   // question text -> answer; null when skipped
+    public QuestionEventArgs(Dictionary<string, object> answers) { Answers = answers; }
+}
+
+// AskUserQuestion: each question with its options as rows, an "Other" box, and Submit / Skip.
+// The answers go back to claude in updatedInput.answers, keyed by the question text.
+public class QuestionBlock : RequestBlock {
+    class Q {
+        public string Text, Header;
+        public bool Multi;
+        public readonly List<OptionRow> Rows = new List<OptionRow>();
+        public TextBox Other;
+        public Rectangle HeaderRect, TextRect, OtherRect;
+    }
+    public readonly Dictionary<string, object> Input;
+    public event EventHandler<QuestionEventArgs> Answered;
+    readonly List<Q> qs = new List<Q>();
+    readonly ChatButton submit, skip;
+    string outcome;
+    const int Pad = 16;
+    const TextFormatFlags Wrap = TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.TextBoxControl;
+
+    public QuestionBlock(string requestId, Dictionary<string, object> input) {
+        RequestId = requestId; Input = input;
+        TopGap = 16;
+        var list = J.L(input, "questions");
+        if (list != null) foreach (object o in list) {
+            var q = new Q { Text = J.S(o, "question") ?? "", Header = J.S(o, "header") ?? "", Multi = J.B(o, "multiSelect") };
+            var opts = J.L(o, "options");
+            if (opts != null) foreach (object op in opts) {
+                var row = new OptionRow(J.S(op, "label") ?? (op as string) ?? "", J.S(op, "description"), q.Multi);
+                Q qq = q;
+                row.Click += (s, e) => Pick(qq, row);
+                q.Rows.Add(row);
+                Controls.Add(row);
+            }
+            q.Other = new TextBox();
+            q.Other.BorderStyle = BorderStyle.None;
+            q.Other.BackColor = ChatColors.Box; q.Other.ForeColor = ChatColors.Bright; q.Other.Font = ChatFonts.Body;
+            ChatNative.CueBanner(q.Other, q.Rows.Count > 0 ? "Other (type your own answer)" : "Type your answer");
+            Q oq = q;
+            q.Other.TextChanged += (s, e) => {
+                if (!oq.Multi && oq.Other.Text.Trim().Length > 0) foreach (var r in oq.Rows) r.Selected = false;
+                UpdateSubmit();
+            };
+            q.Other.KeyDown += (s, e) => {
+                if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; e.Handled = true; TrySubmit(); }
+            };
+            q.Other.GotFocus += (s, e) => Invalidate();
+            q.Other.LostFocus += (s, e) => Invalidate();
+            Controls.Add(q.Other);
+            qs.Add(q);
+        }
+        submit = new ChatButton("Submit", false);
+        submit.Click += (s, e) => TrySubmit();
+        skip = new ChatButton("Skip", false);
+        skip.Click += (s, e) => Finish(null);
+        Controls.Add(submit);
+        Controls.Add(skip);
+        UpdateSubmit();
+    }
+
+    void Pick(Q q, OptionRow row) {
+        if (outcome != null) return;
+        if (q.Multi) row.Selected = !row.Selected;
+        else {
+            foreach (var r in q.Rows) r.Selected = r == row;
+            q.Other.Text = "";
+            if (qs.Count == 1) { TrySubmit(); return; }   // one single-choice question: a click answers it
+        }
+        UpdateSubmit();
+    }
+
+    string Answer(Q q) {
+        var parts = new List<string>();
+        foreach (var r in q.Rows) if (r.Selected) parts.Add(r.Label);
+        string other = q.Other.Text.Trim();
+        if (other.Length > 0) parts.Add(other);
+        return string.Join(", ", parts.ToArray());
+    }
+
+    bool Complete() {
+        foreach (var q in qs) if (Answer(q).Length == 0) return false;
+        return true;
+    }
+
+    void UpdateSubmit() {
+        bool ok = Complete();
+        if (submit.Primary != ok) { submit.Primary = ok; submit.Invalidate(); }
+    }
+
+    void TrySubmit() {
+        if (outcome != null) return;
+        if (!Complete()) {
+            foreach (var q in qs) if (Answer(q).Length == 0) { q.Other.Focus(); break; }
+            return;
+        }
+        var answers = new Dictionary<string, object>();
+        foreach (var q in qs) answers[q.Text] = Answer(q);
+        Finish(answers);
+    }
+
+    void Finish(Dictionary<string, object> answers) {
+        if (outcome != null) return;
+        if (answers == null) outcome = "You skipped Claude's question";
+        else {
+            var vals = new List<string>();
+            foreach (var q in qs) vals.Add(Answer(q));
+            outcome = "You answered: " + string.Join("; ", vals.ToArray());
+        }
+        Close();
+        if (Answered != null) Answered(this, new QuestionEventArgs(answers));
+    }
+
+    public override void Cancel() {
+        if (outcome != null) return;
+        outcome = "No longer needed: Claude's question";
+        Close();
+    }
+
+    void Close() {
+        var all = new Control[Controls.Count];
+        Controls.CopyTo(all, 0);
+        foreach (var c in all) c.Dispose();
+        Invalidate();
+        Changed();
+    }
+
+    public override bool Pending { get { return outcome == null; } }
+
+    public override int Arrange(int width) {
+        if (outcome != null) return 24;
+        int inner = width - 2 * Pad;
+        int y = Pad + 30;
+        foreach (var q in qs) {
+            if (q.Header.Length > 0) {
+                int hw = TextRenderer.MeasureText(q.Header, ChatFonts.Small).Width + 14;
+                q.HeaderRect = new Rectangle(Pad, y, Math.Min(inner, hw), 20);
+                y += 26;
+            } else q.HeaderRect = Rectangle.Empty;
+            int th = q.Text.Length == 0 ? 0 : TextRenderer.MeasureText(q.Text, ChatFonts.Body, new Size(inner, int.MaxValue), Wrap).Height;
+            q.TextRect = new Rectangle(Pad, y, inner, th);
+            y += th + (th > 0 ? 10 : 0);
+            foreach (var r in q.Rows) {
+                int h = r.Measure(inner);
+                r.SetBounds(Pad, y, inner, h);
+                y += h + 6;
+            }
+            q.OtherRect = new Rectangle(Pad, y, inner, 36);
+            q.Other.SetBounds(Pad + 14, y + (36 - q.Other.Height) / 2, inner - 28, q.Other.Height);
+            y += 36 + 18;
+        }
+        y -= 4;
+        submit.Location = new Point(Pad, y);
+        skip.Location = new Point(submit.Right + 8, y);
+        return y + 32 + Pad;
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        g.Clear(ChatColors.Bg);
+        if (outcome != null) {
+            TextRenderer.DrawText(g, outcome, ChatFonts.Body, new Rectangle(0, 0, Width, Height), ChatColors.Muted,
+                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            return;
+        }
+        ChatDraw.Box(g, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 12, ChatColors.Box, ChatColors.BoxBorderLit);
+        TextRenderer.DrawText(g, qs.Count > 1 ? "Claude has some questions" : "Claude has a question", ChatFonts.Bold,
+            new Rectangle(Pad, Pad, Width - 2 * Pad, 24), ChatColors.Bright,
+            TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+        foreach (var q in qs) {
+            if (!q.HeaderRect.IsEmpty) {
+                ChatDraw.Box(g, q.HeaderRect, 6, ChatColors.Hover, Color.Empty);
+                TextRenderer.DrawText(g, q.Header, ChatFonts.Small, q.HeaderRect, ChatColors.Muted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+            }
+            if (q.TextRect.Height > 0) TextRenderer.DrawText(g, q.Text, ChatFonts.Body, q.TextRect, ChatColors.Text, Wrap);
+            ChatDraw.Box(g, q.OtherRect, 8, Color.Empty, q.Other.Focused ? ChatColors.BoxBorderLit : ChatColors.BoxBorder);
+        }
     }
 }
 
@@ -2421,6 +2725,244 @@ public class BusyBlock : ChatBlock {
     protected override void Dispose(bool disposing) { if (disposing) timer.Dispose(); base.Dispose(disposing); }
 }
 
+// An image attached to a message: base64 data for claude and a small thumbnail to show.
+public class ChatImage : IDisposable {
+    public string MediaType, Data;   // Data is dropped once sent
+    public Bitmap Thumb;              // null when it can't be decoded here (e.g. WebP)
+    const int MaxSide = 2000, MaxBytes = 3750000;   // the API takes up to 5 MB of base64 per image
+    const long MaxFile = 50L * 1024 * 1024;
+
+    public void Dispose() { if (Thumb != null) { Thumb.Dispose(); Thumb = null; } Data = null; }
+
+    public static bool IsImageFile(string path) {
+        switch ((Path.GetExtension(path) ?? "").ToLowerInvariant()) {
+            case ".png": case ".jpg": case ".jpeg": case ".gif": case ".webp": case ".bmp": case ".tif": case ".tiff": return true;
+        }
+        return false;
+    }
+
+    static string TypeOf(string path) {
+        switch ((Path.GetExtension(path) ?? "").ToLowerInvariant()) {
+            case ".png": return "image/png";
+            case ".jpg": case ".jpeg": return "image/jpeg";
+            case ".gif": return "image/gif";
+            case ".webp": return "image/webp";
+        }
+        return null;   // decoded and re-encoded as PNG
+    }
+
+    public static ChatImage FromFile(string path) {
+        try {
+            if (new FileInfo(path).Length > MaxFile) return null;
+            byte[] bytes = File.ReadAllBytes(path);
+            string type = TypeOf(path);
+            Image img = null;
+            try { img = Image.FromStream(new MemoryStream(bytes)); } catch (Exception) { }
+            if (img == null) {
+                if (type == "image/webp" && bytes.Length <= MaxBytes)
+                    return new ChatImage { MediaType = type, Data = Convert.ToBase64String(bytes) };
+                return null;
+            }
+            using (img) return Encode(img, bytes, type);
+        } catch (Exception) { return null; }
+    }
+
+    public static ChatImage FromBytes(byte[] bytes, string type) {
+        try { using (var img = Image.FromStream(new MemoryStream(bytes))) return Encode(img, bytes, type); }
+        catch (Exception) { return null; }
+    }
+
+    public static ChatImage FromImage(Image img) {
+        try { return Encode(img, null, null); } catch (Exception) { return null; }
+    }
+
+    // For a message loaded from a transcript: only the thumbnail is kept.
+    public static ChatImage FromBase64(string type, string data) {
+        var c = new ChatImage { MediaType = type };
+        try { using (var img = Image.FromStream(new MemoryStream(Convert.FromBase64String(data ?? "")))) c.Thumb = MakeThumb(img); }
+        catch (Exception) { }
+        return c;
+    }
+
+    static ChatImage Encode(Image img, byte[] original, string type) {
+        var c = new ChatImage();
+        c.Thumb = MakeThumb(img);
+        if (original != null && type != null && original.Length <= MaxBytes && Math.Max(img.Width, img.Height) <= MaxSide) {
+            c.MediaType = type;
+            c.Data = Convert.ToBase64String(original);
+            return c;
+        }
+        using (var scaled = Scale(img, MaxSide)) {
+            byte[] bytes;
+            using (var ms = new MemoryStream()) { scaled.Save(ms, ImageFormat.Png); bytes = ms.ToArray(); }
+            c.MediaType = "image/png";
+            if (bytes.Length > MaxBytes) {
+                for (long q = 90; q >= 50 && bytes.Length > MaxBytes; q -= 20) bytes = Jpeg(scaled, q);
+                c.MediaType = "image/jpeg";
+            }
+            c.Data = Convert.ToBase64String(bytes);
+        }
+        return c;
+    }
+
+    static Bitmap Scale(Image img, int max) {
+        int w = img.Width, h = img.Height;
+        double f = Math.Min(1.0, (double)max / Math.Max(w, h));
+        int nw = Math.Max(1, (int)Math.Round(w * f)), nh = Math.Max(1, (int)Math.Round(h * f));
+        var b = new Bitmap(nw, nh, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(b)) {
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.DrawImage(img, 0, 0, nw, nh);
+        }
+        return b;
+    }
+
+    static byte[] Jpeg(Image img, long quality) {
+        ImageCodecInfo codec = null;
+        foreach (var ci in ImageCodecInfo.GetImageEncoders()) if (ci.MimeType == "image/jpeg") codec = ci;
+        using (var flat = new Bitmap(img.Width, img.Height, PixelFormat.Format24bppRgb)) {
+            using (var g = Graphics.FromImage(flat)) { g.Clear(Color.White); g.DrawImage(img, 0, 0, img.Width, img.Height); }
+            using (var ms = new MemoryStream()) {
+                var ps = new EncoderParameters(1);
+                ps.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+                flat.Save(ms, codec, ps);
+                return ms.ToArray();
+            }
+        }
+    }
+
+    static Bitmap MakeThumb(Image img) {
+        double f = Math.Min(1.0, Math.Min(320.0 / img.Width, 200.0 / img.Height));
+        int w = Math.Max(1, (int)(img.Width * f)), h = Math.Max(1, (int)(img.Height * f));
+        var b = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(b)) {
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.DrawImage(img, 0, 0, w, h);
+        }
+        return b;
+    }
+
+    // Draws the thumbnail into r with rounded corners (or a placeholder when there is none).
+    public void Draw(Graphics g, Rectangle r) {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var path = ChatDraw.Round(r, 8)) {
+            if (Thumb != null) {
+                var clip = g.Clip;
+                g.SetClip(path);
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.DrawImage(Thumb, r);
+                g.Clip = clip;
+            } else {
+                using (var b = new SolidBrush(ChatColors.Hover)) g.FillPath(b, path);
+                string label = string.IsNullOrEmpty(MediaType) ? "image" : MediaType.Replace("image/", "").ToUpperInvariant();
+                TextRenderer.DrawText(g, label, ChatFonts.Small, r, ChatColors.Muted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            }
+            using (var p = new Pen(ChatColors.BoxBorder)) g.DrawPath(p, path);
+        }
+    }
+
+    // Size of a thumbnail drawn h pixels high.
+    public Size SizeAt(int h) {
+        if (Thumb == null) return new Size(h, h);
+        int w = (int)Math.Round((double)Thumb.Width * h / Thumb.Height);
+        return new Size(Math.Max(h * 2 / 3, Math.Min(h * 3, w)), h);
+    }
+}
+
+// The images attached to the message being written, each with a remove button. Wraps onto more rows.
+public class AttachmentStrip : Control {
+    public readonly List<ChatImage> Items = new List<ChatImage>();
+    public event EventHandler ItemsChanged;
+    const int H = 60, Gap = 8;
+    readonly List<Rectangle> tiles = new List<Rectangle>();
+    int hot = -1;
+
+    public AttachmentStrip() {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.Selectable, false);
+        BackColor = ChatColors.Box;
+    }
+
+    public void Add(ChatImage img) { Items.Add(img); Layout2(Width); Invalidate(); if (ItemsChanged != null) ItemsChanged(this, EventArgs.Empty); }
+
+    // Hands the images over (to the message being sent) and empties the strip.
+    public List<ChatImage> Take() {
+        var list = new List<ChatImage>(Items);
+        Items.Clear();
+        tiles.Clear();
+        hot = -1;
+        Invalidate();
+        if (ItemsChanged != null) ItemsChanged(this, EventArgs.Empty);
+        return list;
+    }
+
+    // Lays the tiles out for this width and returns the height they need.
+    public int Layout2(int width) {
+        tiles.Clear();
+        int x = 0, y = 0;
+        foreach (var it in Items) {
+            Size s = it.SizeAt(H);
+            if (s.Width > width) s.Width = Math.Max(20, width);
+            if (x > 0 && x + s.Width > width) { x = 0; y += H + Gap; }
+            tiles.Add(new Rectangle(x, y, s.Width, H));
+            x += s.Width + Gap;
+        }
+        return Items.Count == 0 ? 0 : y + H;
+    }
+
+    Rectangle CloseRect(Rectangle t) { return new Rectangle(t.Right - 22, t.Top + 4, 18, 18); }
+
+    protected override void OnResize(EventArgs e) { base.OnResize(e); Layout2(Width); }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        g.Clear(BackColor);
+        for (int i = 0; i < Items.Count && i < tiles.Count; i++) {
+            Items[i].Draw(g, tiles[i]);
+            Rectangle c = CloseRect(tiles[i]);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var b = new SolidBrush(i == hot ? Color.FromArgb(235, 20, 20, 20) : Color.FromArgb(190, 20, 20, 20))) g.FillEllipse(b, c);
+            using (var p = new Pen(i == hot ? Color.White : ChatColors.Text, 1.5f)) {
+                p.StartCap = LineCap.Round; p.EndCap = LineCap.Round;
+                float cx = c.X + c.Width / 2f, cy = c.Y + c.Height / 2f;
+                g.DrawLine(p, cx - 3.5f, cy - 3.5f, cx + 3.5f, cy + 3.5f);
+                g.DrawLine(p, cx + 3.5f, cy - 3.5f, cx - 3.5f, cy + 3.5f);
+            }
+        }
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e) {
+        base.OnMouseMove(e);
+        int h = -1;
+        for (int i = 0; i < tiles.Count; i++) if (CloseRect(tiles[i]).Contains(e.Location)) h = i;
+        if (h != hot) { hot = h; Cursor = h >= 0 ? Cursors.Hand : Cursors.Default; Invalidate(); }
+    }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hot = -1; Invalidate(); }
+    protected override void OnMouseUp(MouseEventArgs e) {
+        base.OnMouseUp(e);
+        if (e.Button != MouseButtons.Left || hot < 0 || hot >= Items.Count) return;
+        Items[hot].Dispose();
+        Items.RemoveAt(hot);
+        hot = -1;
+        Cursor = Cursors.Default;
+        Layout2(Width);
+        Invalidate();
+        if (ItemsChanged != null) ItemsChanged(this, EventArgs.Empty);
+    }
+}
+
+// The message box. Raises PasteRequested before a paste (Ctrl+V, Shift+Insert or the menu) so images can be taken.
+public class ComposerInput : TextBox {
+    public Func<bool> PasteRequested;   // returns true when it handled the paste
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x0302 && PasteRequested != null && PasteRequested()) return;   // WM_PASTE
+        base.WndProc(ref m);
+    }
+}
+
 public class ComposerBox : Panel {
     public bool Lit;
     public ComposerBox() {
@@ -2482,7 +3024,8 @@ public class ChatView : UserControl {
     readonly ChatScroller scroller;
     readonly Panel column, bottom;
     readonly ComposerBox composer;
-    readonly TextBox input;
+    readonly ComposerInput input;
+    readonly AttachmentStrip attach;
     readonly Label hint, status, modelLabel, modeLabel;
     readonly SendButton send;
     readonly ListBox slash;
@@ -2523,20 +3066,30 @@ public class ChatView : UserControl {
         bottom.BackColor = ChatColors.Bg;
 
         composer = new ComposerBox();
-        input = new TextBox();
+        input = new ComposerInput();
         input.Multiline = true; input.AcceptsReturn = true; input.WordWrap = true;
         input.BorderStyle = BorderStyle.None; input.ScrollBars = ScrollBars.None;
         input.BackColor = ChatColors.Box; input.ForeColor = ChatColors.Bright; input.Font = ChatFonts.Body;
         hint = new Label();
-        hint.Text = "Type / for commands"; hint.AutoSize = true; hint.Font = ChatFonts.Body;
+        hint.Text = "Type / for commands, or paste an image"; hint.AutoSize = true; hint.Font = ChatFonts.Body;
         hint.ForeColor = ChatColors.Faint; hint.BackColor = ChatColors.Box; hint.Cursor = Cursors.IBeam;
         hint.Click += (s, e) => input.Focus();
         composer.Click += (s, e) => input.Focus();
         send = new SendButton();
         send.Click += (s, e) => SendOrStop();
+        attach = new AttachmentStrip();
+        attach.Visible = false;
+        attach.ItemsChanged += (s, e) => UpdateComposer();
+        composer.Controls.Add(attach);
         composer.Controls.Add(hint);
         composer.Controls.Add(input);
         composer.Controls.Add(send);
+        input.PasteRequested = PasteImages;
+        foreach (Control c in new Control[] { composer, input, hint, attach, send }) {
+            c.AllowDrop = true;
+            c.DragEnter += OnDragEnter;
+            c.DragDrop += OnDragDrop;
+        }
 
         status = NewFooterLabel(ChatColors.Faint);
         status.AutoSize = false; status.AutoEllipsis = true;
@@ -2598,16 +3151,26 @@ public class ChatView : UserControl {
 
     public void FocusInput() { if (input.CanFocus) input.Focus(); }
 
-    public void SendText(string text) {
+    public void SendText(string text) { SendText(text, null); }
+
+    public void SendText(string text, List<ChatImage> images) {
         text = (text ?? "").Trim();
-        if (text.Length == 0) return;
-        if (!EnsureRunning()) return;
-        AddBlock(new UserBlock(text));
+        if (images == null) images = new List<ChatImage>();
+        if (text.Length == 0 && images.Count == 0) return;
+        if (!EnsureRunning()) { foreach (var im in images) im.Dispose(); return; }
+        var content = new List<object>();
+        foreach (var im in images) {
+            if (im.Data == null) continue;
+            content.Add(J.Obj("type", "image", "source", J.Obj("type", "base64", "media_type", im.MediaType, "data", im.Data)));
+        }
+        if (text.Length > 0) content.Add(J.Obj("type", "text", "text", text));
+        var msg = J.Obj("type", "user", "message", J.Obj("role", "user", "content", content));
+        string json = J.Write(msg);
+        foreach (var im in images) im.Data = null;   // only the thumbnail is needed from here on
+        AddBlock(new UserBlock(text, images));
         lastTools = null;
         followTail = true;
-        var msg = J.Obj("type", "user", "message", J.Obj("role", "user", "content",
-            new List<object> { J.Obj("type", "text", "text", text) }));
-        if (!claude.Send(J.Write(msg))) {
+        if (!claude.Send(json)) {
             AddNotice("Couldn't reach Claude", "The message wasn't sent. Try again in a moment.", true);
             return;
         }
@@ -2712,7 +3275,7 @@ public class ChatView : UserControl {
         pending = 0;
         live = null;
         SetBusy(false);
-        foreach (var b in blocks) { var p = b as PermissionBlock; if (p != null) p.Cancel(); }
+        foreach (var b in blocks) { var p = b as RequestBlock; if (p != null) p.Cancel(); }
         if (expected) return;
         string err = claude.ErrorText.Trim();
         if (err.Length > 700) err = "\u2026" + err.Substring(err.Length - 700);
@@ -2732,7 +3295,7 @@ public class ChatView : UserControl {
             case "control_request": HandleControl(m); break;
             case "control_cancel_request": {
                 string id = J.S(m, "request_id");
-                foreach (var b in blocks) { var p = b as PermissionBlock; if (p != null && p.RequestId == id) p.Cancel(); }
+                foreach (var b in blocks) { var p = b as RequestBlock; if (p != null && p.RequestId == id) p.Cancel(); }
                 UpdateBusyLabel();
                 break;
             }
@@ -2816,6 +3379,14 @@ public class ChatView : UserControl {
         if (c is string) { if (history) AddUserText((string)c); return; }
         var list = c as List<object>;
         if (list == null) return;
+        List<ChatImage> images = null;
+        if (history) foreach (object o in list) {
+            if (J.S(o, "type") != "image") continue;
+            var src = J.D(o, "source");
+            if (J.S(src, "type") != "base64") continue;
+            if (images == null) images = new List<ChatImage>();
+            images.Add(ChatImage.FromBase64(J.S(src, "media_type"), J.S(src, "data")));
+        }
         foreach (object o in list) {
             string t = J.S(o, "type");
             if (t == "tool_result") {
@@ -2827,26 +3398,33 @@ public class ChatView : UserControl {
                     x.Value.Result = ToolText.ResultText(J.Get(o, "content"));
                     if (!x.Key.IsDisposed) x.Key.Refresh2();
                 }
-            } else if (t == "text" && history) AddUserText(J.S(o, "text"));
+            } else if (t == "text" && history) {
+                if (AddUserText(J.S(o, "text"), images)) images = null;
+            }
         }
+        if (images != null) { AddBlock(new UserBlock("", images)); lastTools = null; }
     }
 
     static readonly Regex CommandRx = new Regex(@"<command-name>(.*?)</command-name>", RegexOptions.Singleline);
     static readonly Regex ArgsRx = new Regex(@"<command-args>(.*?)</command-args>", RegexOptions.Singleline);
 
-    void AddUserText(string text) {
-        if (string.IsNullOrEmpty(text)) return;
+    void AddUserText(string text) { AddUserText(text, null); }
+
+    // Shows a message from the transcript; false when it was internal and skipped (its images then aren't used).
+    bool AddUserText(string text, List<ChatImage> images) {
+        if (string.IsNullOrEmpty(text)) return false;
         string t = text.TrimStart();
         if (t.StartsWith("<command-name>") || t.StartsWith("<command-message>")) {
             Match m = CommandRx.Match(t);
-            if (!m.Success) return;
+            if (!m.Success) return false;
             string name = m.Groups[1].Value.Trim();
             if (!name.StartsWith("/")) name = "/" + name;
             Match a = ArgsRx.Match(t);
             text = name + (a.Success && a.Groups[1].Value.Trim().Length > 0 ? " " + a.Groups[1].Value.Trim() : "");
-        } else if (t.StartsWith("<") || t.StartsWith("Caveat:") || t.StartsWith("[Request interrupted")) return;
-        AddBlock(new UserBlock(text));
+        } else if (t.StartsWith("<") || t.StartsWith("Caveat:") || t.StartsWith("[Request interrupted")) return false;
+        AddBlock(new UserBlock(text, images));
         lastTools = null;
+        return true;
     }
 
     void HandleResult(Dictionary<string, object> m) {
@@ -2879,6 +3457,15 @@ public class ChatView : UserControl {
     void HandleControl(Dictionary<string, object> m) {
         string rid = J.S(m, "request_id");
         var req = J.D(m, "request");
+        if (J.S(req, "subtype") == "can_use_tool" && J.S(req, "tool_name") == "AskUserQuestion") {
+            var q = new QuestionBlock(rid, J.D(req, "input") ?? new Dictionary<string, object>());
+            q.Answered += (s, e) => RespondQuestion(q, e.Answers);
+            AddBlock(q);
+            lastTools = null;
+            followTail = true;
+            UpdateBusyLabel();
+            return;
+        }
         if (J.S(req, "subtype") == "can_use_tool") {
             var p = new PermissionBlock(rid, J.S(req, "tool_name"), J.S(req, "display_name"), J.D(req, "input"),
                                         J.L(req, "permission_suggestions"), J.S(req, "description"));
@@ -2906,6 +3493,19 @@ public class ChatView : UserControl {
             if (p.Tool == "ExitPlanMode" && mode == "plan") { mode = "default"; UpdateFooter(); }
         }
         claude.Send(J.Write(J.Obj("type", "control_response", "response", J.Obj("subtype", "success", "request_id", p.RequestId, "response", r))));
+        UpdateBusyLabel();
+        input.Focus();
+    }
+
+    void RespondQuestion(QuestionBlock q, Dictionary<string, object> answers) {
+        Dictionary<string, object> r;
+        if (answers == null) r = J.Obj("behavior", "deny", "message", "The user chose not to answer these questions.");
+        else {
+            var updated = new Dictionary<string, object>(q.Input);
+            updated["answers"] = answers;
+            r = J.Obj("behavior", "allow", "updatedInput", updated);
+        }
+        claude.Send(J.Write(J.Obj("type", "control_response", "response", J.Obj("subtype", "success", "request_id", q.RequestId, "response", r))));
         UpdateBusyLabel();
         input.Focus();
     }
@@ -2957,7 +3557,7 @@ public class ChatView : UserControl {
     void UpdateBusyLabel() {
         if (busyBlock == null) return;
         bool waiting = false;
-        foreach (var b in blocks) { var p = b as PermissionBlock; if (p != null && p.Pending) waiting = true; }
+        foreach (var b in blocks) { var p = b as RequestBlock; if (p != null && p.Pending) waiting = true; }
         busyBlock.Label = waiting ? "Waiting for your answer" : "Thinking";
         busyBlock.Invalidate();
     }
@@ -3012,10 +3612,13 @@ public class ChatView : UserControl {
         int th = Math.Max(lineH, Math.Min(maxH, need));
         var bars = need > maxH ? ScrollBars.Vertical : ScrollBars.None;
         if (input.ScrollBars != bars) input.ScrollBars = bars;
-        int ch = Math.Max(58, th + 34);
+        int stripH = attach.Items.Count > 0 ? attach.Layout2(cw - 28) + 6 : 0;
+        attach.Visible = stripH > 0;
+        if (stripH > 0) attach.SetBounds(14, 14, cw - 28, stripH - 6);
+        int ch = Math.Max(58, th + 34) + stripH;
         composer.SetBounds(x, 2, cw, ch);
-        input.SetBounds(18, 17, textW, th);
-        hint.Location = new Point(18, 17);
+        input.SetBounds(18, 17 + stripH, textW, th);
+        hint.Location = new Point(18, 17 + stripH);
         send.SetBounds(cw - 45, ch - 45, 32, 32);
         int fy = composer.Bottom + 7;
         modeLabel.Location = new Point(x + cw - modeLabel.Width - 8, fy);
@@ -3028,7 +3631,7 @@ public class ChatView : UserControl {
 
     void UpdateComposer() {
         hint.Visible = input.TextLength == 0;
-        send.Active = input.Text.Trim().Length > 0;
+        send.Active = input.Text.Trim().Length > 0 || attach.Items.Count > 0;
         send.Stop = busy && !send.Active;
         send.Invalidate();
         LayoutBottom();
@@ -3082,17 +3685,78 @@ public class ChatView : UserControl {
 
     // ---- input
     void SendOrStop() {
-        if (input.Text.Trim().Length > 0) Submit();
+        if (input.Text.Trim().Length > 0 || attach.Items.Count > 0) Submit();
         else if (busy) Interrupt();
         input.Focus();
     }
 
     void Submit() {
         string text = input.Text;
-        if (text.Trim().Length == 0) return;
+        if (text.Trim().Length == 0 && attach.Items.Count == 0) return;
         input.Clear();
         slash.Visible = false;
-        SendText(text);
+        SendText(text, attach.Take());
+    }
+
+    const int MaxAttachments = 10;
+
+    // Ctrl+V and friends: takes images (or image files) from the clipboard. Text is left to the TextBox.
+    bool PasteImages() {
+        IDataObject d;
+        try { d = Clipboard.GetDataObject(); } catch (Exception) { return false; }
+        if (d == null) return false;
+        var found = new List<ChatImage>();
+        try {
+            if (d.GetDataPresent(DataFormats.FileDrop)) {
+                var files = d.GetData(DataFormats.FileDrop) as string[];
+                if (files != null) foreach (string f in files) if (ChatImage.IsImageFile(f)) Collect(found, ChatImage.FromFile(f), Path.GetFileName(f));
+                if (found.Count == 0) return false;
+            } else if (d.GetDataPresent(DataFormats.UnicodeText) || d.GetDataPresent(DataFormats.Text)) {
+                return false;   // e.g. Word or Excel put a picture of the text there too
+            } else if (d.GetDataPresent("PNG")) {
+                var ms = d.GetData("PNG") as MemoryStream;
+                if (ms != null) Collect(found, ChatImage.FromBytes(ms.ToArray(), "image/png"), "the pasted image");
+            }
+            if (found.Count == 0 && Clipboard.ContainsImage()) {
+                using (Image img = Clipboard.GetImage()) if (img != null) Collect(found, ChatImage.FromImage(img), "the pasted image");
+            }
+        } catch (Exception) { }
+        if (found.Count == 0) return false;
+        AddAttachments(found);
+        return true;
+    }
+
+    void Collect(List<ChatImage> into, ChatImage img, string name) {
+        if (img != null) into.Add(img);
+        else AddNotice("Couldn't attach an image", "Agent Tabs couldn't read " + name + ".", true);
+    }
+
+    void AddAttachments(List<ChatImage> list) {
+        int dropped = 0;
+        foreach (var im in list) {
+            if (attach.Items.Count >= MaxAttachments) { im.Dispose(); dropped++; continue; }
+            attach.Add(im);
+        }
+        if (dropped > 0) AddNotice("Too many images", "A message can carry up to " + MaxAttachments + " images.", true);
+        input.Focus();
+    }
+
+    static List<string> DroppedImages(IDataObject d) {
+        var list = new List<string>();
+        if (d == null || !d.GetDataPresent(DataFormats.FileDrop)) return list;
+        var files = d.GetData(DataFormats.FileDrop) as string[];
+        if (files != null) foreach (string f in files) if (ChatImage.IsImageFile(f)) list.Add(f);
+        return list;
+    }
+
+    void OnDragEnter(object sender, DragEventArgs e) {
+        e.Effect = DroppedImages(e.Data).Count > 0 ? DragDropEffects.Copy : DragDropEffects.None;
+    }
+
+    void OnDragDrop(object sender, DragEventArgs e) {
+        var found = new List<ChatImage>();
+        foreach (string f in DroppedImages(e.Data)) Collect(found, ChatImage.FromFile(f), Path.GetFileName(f));
+        if (found.Count > 0) AddAttachments(found);
     }
 
     void InputKeyDown(object sender, KeyEventArgs e) {
@@ -3107,6 +3771,9 @@ public class ChatView : UserControl {
                 e.SuppressKeyPress = true; e.Handled = true; return;
             }
             if (e.KeyCode == Keys.Escape) { slash.Visible = false; e.SuppressKeyPress = true; return; }
+        }
+        if ((e.Control && !e.Alt && e.KeyCode == Keys.V) || (e.Shift && e.KeyCode == Keys.Insert)) {
+            if (PasteImages()) { e.SuppressKeyPress = true; e.Handled = true; return; }
         }
         if (e.KeyCode == Keys.Enter && !e.Shift && !e.Control && !e.Alt) { e.SuppressKeyPress = true; e.Handled = true; Submit(); return; }
         if (e.KeyCode == Keys.Escape && busy) { e.SuppressKeyPress = true; Interrupt(); }
