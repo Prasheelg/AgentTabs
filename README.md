@@ -76,6 +76,8 @@ Claude's replies as formatted text with code blocks, and tool use folded into li
 from (one or several, as the question allows) and a box for your own answer; **Skip** declines to answer.
 
 - **Enter** sends and **Shift+Enter** starts a new line. Type **/** for a list of commands.
+- **Up** and **Down** go back and forth through the messages you've sent (including those of a reopened
+  conversation), and **Shift+Tab** cycles the permission mode, as in the terminal.
 - Paste an image (**Ctrl+V**, e.g. a screenshot or a copied image file) or drop image files on the message box to
   attach them, up to 10 per message. Large images are scaled down to 2000 px on the longest side.
 - While Claude works, the send button turns into a stop button; **Esc** also stops it.

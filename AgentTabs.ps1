@@ -3334,6 +3334,13 @@ public class ChatView : UserControl {
     // Kept when claude restarts, and passed on when the pane switches to the terminal.
     public string ModelChoice { get; set; }
 
+    // Messages sent from the box, oldest first, for Up / Down; browse is the one shown (-1: the draft).
+    readonly List<string> sent = new List<string>();
+    int browse = -1;
+    string draft = "";
+    bool recalling;
+    const int MaxSent = 200;
+
     public string SessionId { get; private set; }
     public string Model { get; private set; }
     public bool Busy { get { return busy; } }
@@ -3410,7 +3417,7 @@ public class ChatView : UserControl {
 
         input.TextChanged += (s, e) => { UpdateComposer(); UpdateSlash(); };
         input.KeyDown += InputKeyDown;
-        input.PreviewKeyDown += (s, e) => { if (e.KeyCode == Keys.Tab && slash.Visible) e.IsInputKey = true; };
+        input.PreviewKeyDown += (s, e) => { if (e.KeyCode == Keys.Tab && (slash.Visible || e.Shift)) e.IsInputKey = true; };
         input.GotFocus += (s, e) => { composer.Lit = true; composer.Invalidate(); };
         input.LostFocus += (s, e) => { composer.Lit = false; composer.Invalidate(); slash.Visible = false; };
         scroller.Resize += (s, e) => Reflow();
@@ -3762,6 +3769,7 @@ public class ChatView : UserControl {
             Match a = ArgsRx.Match(t);
             text = name + (a.Success && a.Groups[1].Value.Trim().Length > 0 ? " " + a.Groups[1].Value.Trim() : "");
         } else if (t.StartsWith("<") || t.StartsWith("Caveat:") || t.StartsWith("[Request interrupted")) return false;
+        Remember(text);
         AddBlock(new UserBlock(text, images));
         lastTools = null;
         return true;
@@ -4059,10 +4067,59 @@ public class ChatView : UserControl {
     }
 
     void SetMode(string id) {
+        string before = mode;
         mode = id;
-        if (claude.Running) SendControl("set_permission_mode", J.Obj("mode", id));
+        if (claude.Running) SendControl("set_permission_mode", J.Obj("mode", id), (r, error) => {
+            if (error == null) return;
+            if (mode == id) { mode = before; UpdateFooter(); }
+            AddNotice("Couldn't switch to " + ModeName(id), error, true);
+        });
         UpdateFooter();
         input.Focus();
+    }
+
+    static string ModeName(string id) {
+        foreach (var m in Modes) if (m[0] == id) return m[1];
+        return id;
+    }
+
+    // Shift+Tab: the next permission mode, in the menu's order.
+    void CycleMode() {
+        int i = 0;
+        for (int k = 0; k < Modes.Length; k++) if (Modes[k][0] == mode) i = k;
+        SetMode(Modes[(i + 1) % Modes.Length][0]);
+    }
+
+    // ---- message history (Up / Down)
+    void Remember(string text) {
+        text = (text ?? "").Trim();
+        if (text.Length == 0) return;
+        if (sent.Count > 0 && sent[sent.Count - 1] == text) return;
+        sent.Add(text);
+        if (sent.Count > MaxSent) sent.RemoveAt(0);
+    }
+
+    void ShowRecalled(string text) {
+        recalling = true;
+        try { input.Text = text; } finally { recalling = false; }
+        input.SelectionStart = input.TextLength;
+        input.ScrollToCaret();
+    }
+
+    // Up on the first line goes back through what was sent, Down on the last line comes forward again.
+    bool Recall(bool older) {
+        int line = input.GetLineFromCharIndex(input.SelectionStart);
+        if (older) {
+            if (line != 0 || browse >= sent.Count - 1) return false;
+            if (browse == -1) draft = input.Text;
+            browse++;
+            ShowRecalled(sent[sent.Count - 1 - browse]);
+        } else {
+            if (browse == -1 || line != input.GetLineFromCharIndex(input.TextLength)) return false;
+            browse--;
+            ShowRecalled(browse == -1 ? draft : sent[sent.Count - 1 - browse]);
+        }
+        return true;
     }
 
     // ---- input
@@ -4075,6 +4132,8 @@ public class ChatView : UserControl {
     void Submit() {
         string text = input.Text;
         if (text.Trim().Length == 0 && attach.Items.Count == 0) return;
+        Remember(text);
+        browse = -1; draft = "";
         input.Clear();
         slash.Visible = false;
         SendText(text, attach.Take());
@@ -4157,12 +4216,17 @@ public class ChatView : UserControl {
         if ((e.Control && !e.Alt && e.KeyCode == Keys.V) || (e.Shift && e.KeyCode == Keys.Insert)) {
             if (PasteImages()) { e.SuppressKeyPress = true; e.Handled = true; return; }
         }
+        if (e.KeyCode == Keys.Tab && e.Shift && !e.Control && !e.Alt) { e.SuppressKeyPress = true; e.Handled = true; CycleMode(); return; }
+        if ((e.KeyCode == Keys.Up || e.KeyCode == Keys.Down) && !e.Shift && !e.Control && !e.Alt && Recall(e.KeyCode == Keys.Up)) {
+            e.SuppressKeyPress = true; e.Handled = true; return;
+        }
         if (e.KeyCode == Keys.Enter && !e.Shift && !e.Control && !e.Alt) { e.SuppressKeyPress = true; e.Handled = true; Submit(); return; }
         if (e.KeyCode == Keys.Escape && busy) { e.SuppressKeyPress = true; Interrupt(); }
         if (e.Control && e.KeyCode == Keys.A) { input.SelectAll(); e.SuppressKeyPress = true; }
     }
 
     void UpdateSlash() {
+        if (recalling) { slash.Visible = false; return; }   // a recalled /command: Up / Down keep browsing
         string t = input.Text;
         if (!t.StartsWith("/") || t.IndexOfAny(new[] { ' ', '\n', '\r' }) >= 0 || !input.Focused) { slash.Visible = false; return; }
         string q = t.Substring(1).ToLowerInvariant();
@@ -4190,7 +4254,7 @@ public class ChatView : UserControl {
         if (slash.SelectedIndex < 0) return;
         string cmd = "/" + slash.SelectedItem;
         slash.Visible = false;
-        if (andSend) { input.Clear(); SendText(cmd); return; }
+        if (andSend) { input.Clear(); Remember(cmd); browse = -1; draft = ""; SendText(cmd); return; }
         input.Text = cmd + " ";
         input.SelectionStart = input.TextLength;
     }
