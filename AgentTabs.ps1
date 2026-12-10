@@ -4177,10 +4177,12 @@ function Draw-ProjectItem($e, $items) {
 # ---------------------------------------------------------------- launching
 $script:HasWT = [bool](Get-Command wt.exe -ErrorAction SilentlyContinue)
 
-# $resumeId continues that conversation (a pane switched over from the chat view); -NoRun leaves out /run.
-function Get-ClaudeCmd($proj, $resumeId, [switch]$NoRun) {
+# $resumeId continues that conversation (a pane switched over from the chat view, or reopened); $newId starts a new
+# one under that id, so the pane knows which transcript is its own; -NoRun leaves out /run.
+function Get-ClaudeCmd($proj, $resumeId, [switch]$NoRun, $newId) {
     $cmd = 'claude'
     if ($resumeId) { $cmd += " --resume $resumeId" }
+    elseif ($newId) { $cmd += " --session-id $newId" }
     elseif ($chkContinue.Checked) { $cmd += ' --continue' }
     if ($chkRemote.Checked) {
         # name the Remote Control session after the project; plain characters only, so no quoting is needed
@@ -4297,15 +4299,18 @@ function Set-ConsoleTheme {
 Set-ConsoleTheme
 
 function Start-Console($proj, $resumeId, [switch]$NoRun) {
+    $newId = $null
+    if (-not $resumeId -and $chkContinue.Checked) { $s = Find-LatestSession $proj.Path; if ($s) { $resumeId = $s.Id } }
+    if (-not $resumeId) { $newId = [guid]::NewGuid().ToString() }
     try {
-        $p = [ConsoleDock]::StartConsole("cmd.exe /k $(Get-ClaudeCmd $proj $resumeId -NoRun:$NoRun)", $proj.Path, $ConsoleTitle)
+        $p = [ConsoleDock]::StartConsole("cmd.exe /k $(Get-ClaudeCmd $proj $resumeId -NoRun:$NoRun -newId $newId)", $proj.Path, $ConsoleTitle)
     } catch {
         [System.Windows.Forms.MessageBox]::Show("Could not start a console for $($proj.Name).`n`n$_", 'Agent Tabs', 'OK', 'Error') | Out-Null
         return $null
     }
     Note-Recent $proj
     $dockTimer.Start()
-    return [pscustomobject]@{ Mode = 'console'; Proc = $p; Hwnd = [IntPtr]::Zero; ResumeId = $resumeId }
+    return [pscustomobject]@{ Mode = 'console'; Proc = $p; Hwnd = [IntPtr]::Zero; ResumeId = $(if ($resumeId) { $resumeId } else { $newId }) }
 }
 
 # ---- chat sessions
@@ -4331,6 +4336,42 @@ function Find-LatestSession($path, $since) {
     return $null
 }
 
+# The conversation a running console is on, from Claude Code's record of its process
+# (~/.claude/sessions/<pid>.json, which follows /clear and /resume). The console is conhost -> cmd -> claude.
+function Get-ConsoleLiveSession($pane) {
+    if (-not $pane.Proc -or $pane.Proc.HasExited) { return $null }
+    $home_ = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.claude' }
+    $dir = Join-Path $home_ 'sessions'
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return $null }
+    try { $procs = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId -ErrorAction Stop) } catch { return $null }
+    $kids = @{}
+    foreach ($p in $procs) { $kids[[int]$p.ParentProcessId] += @([int]$p.ProcessId) }
+    $queue = New-Object System.Collections.Generic.Queue[int]
+    foreach ($k in @($kids[[int]$pane.Proc.Id])) { if ($k) { $queue.Enqueue($k) } }
+    $seen = 0
+    while ($queue.Count -gt 0 -and $seen -lt 50) {
+        $id = $queue.Dequeue(); $seen++
+        $f = Join-Path $dir "$id.json"
+        if (Test-Path -LiteralPath $f) {
+            try { $j = Get-Content -LiteralPath $f -Raw | ConvertFrom-Json; if ($j.sessionId) { return [string]$j.sessionId } } catch { }
+        }
+        foreach ($k in @($kids[$id])) { if ($k) { $queue.Enqueue($k) } }
+    }
+    return $null
+}
+
+# The conversation a pane is showing: a chat pane knows it; a console pane was started with a known id, and its
+# claude process's record says where it moved since (e.g. after /clear).
+function Get-PaneSessionId($pane) {
+    if ($pane.Mode -eq 'chat') {
+        if ($pane.Chat -and $pane.Chat.SessionId) { return $pane.Chat.SessionId }
+        return $pane.ResumeId
+    }
+    $live = Get-ConsoleLiveSession $pane
+    if ($live) { return $live }
+    return $pane.ResumeId
+}
+
 function Find-SessionFile($path, $id) {
     $dir = Get-TranscriptDir $path
     if (-not $dir -or -not $id) { return $null }
@@ -4341,12 +4382,14 @@ function Find-SessionFile($path, $id) {
 
 # Starts a session for a new pane: a chat or a console, as $mode says. By default it's a chat when Chat view is on,
 # except with Remote Control on: only a console session can be reached from the Claude app.
-function Start-Session($proj, $mode) {
+# $session (a pane reopened from last time) continues that conversation, if its transcript is still there.
+function Start-Session($proj, $mode, $session) {
+    if ($session -and -not (Find-SessionFile $proj.Path $session)) { $session = $null }
     if (-not $mode) { $mode = if ($chkChat.Checked -and -not $chkRemote.Checked) { 'chat' } else { 'console' } }
-    if ($mode -ne 'chat') { return (Start-Console $proj) }
+    if ($mode -ne 'chat') { return (Start-Console $proj $session) }
     Note-Recent $proj
-    $resume = $null
-    if ($chkContinue.Checked) { $s = Find-LatestSession $proj.Path; if ($s) { $resume = $s.Id } }
+    $resume = $session
+    if (-not $resume -and $chkContinue.Checked) { $s = Find-LatestSession $proj.Path; if ($s) { $resume = $s.Id } }
     return [pscustomobject]@{ Mode = 'chat'; Proc = $null; Hwnd = [IntPtr]::Zero; ResumeId = $resume }
 }
 
@@ -4385,14 +4428,12 @@ function Switch-PaneMode($pane) {
         $pane.View.Controls.Remove($pane.Chat)
         $pane.Chat.Dispose()
         $pane.Chat = $null
-        $pane.Mode = 'console'; $pane.Proc = $c.Proc; $pane.Hwnd = [IntPtr]::Zero; $pane.ResumeId = $id
+        $pane.Mode = 'console'; $pane.Proc = $c.Proc; $pane.Hwnd = [IntPtr]::Zero; $pane.ResumeId = $c.ResumeId
         $pane.Started = Get-Date; $pane.Failed = $false; $pane.Fresh = $true
         $pane.View.Controls.Add((New-StartingLabel))
     } else {
         if ($pane.Hwnd -eq [IntPtr]::Zero) { return }   # still starting
-        # the console's conversation: the transcript written since it started, else the one it resumed
-        $s = Find-LatestSession $pane.Project.Path $pane.Started.AddSeconds(-2)
-        $id = if ($s) { $s.Id } else { $pane.ResumeId }
+        $id = Get-PaneSessionId $pane
         Stop-PaneConsole $pane
         foreach ($c in @($pane.View.Controls)) { $c.Dispose() }
         $pane.Mode = 'chat'; $pane.Proc = $null; $pane.Hwnd = [IntPtr]::Zero
@@ -4542,8 +4583,8 @@ function Attach-Pane($pane) {
     Update-TabTitle $pane.Tab
 }
 
-function Open-InNewTab($proj, $mode) {
-    $c = Start-Session $proj $mode
+function Open-InNewTab($proj, $mode, $session) {
+    $c = Start-Session $proj $mode $session
     if (-not $c) { return $null }
     $tab = New-Tab
     $pane = New-Pane $tab $proj $c
@@ -4588,8 +4629,8 @@ function Insert-Beside($target, $pane, $orientation) {
 }
 
 # Splits $pane with a new session for $proj.
-function Split-Pane($pane, $orientation, $proj, $mode) {
-    $c = Start-Session $proj $mode
+function Split-Pane($pane, $orientation, $proj, $mode, $session) {
+    $c = Start-Session $proj $mode $session
     if (-not $c) { return $null }
     $tab = $pane.Tab
     $new = New-Pane $tab $proj $c
@@ -4936,7 +4977,8 @@ function Update-Sessions {
 }
 
 # ---------------------------------------------------------------- session restore
-# A tab's layout is saved as a tree: a leaf is @{ path }, a split is @{ split; ratio; a; b } (a = left/top).
+# A tab's layout is saved as a tree: a leaf is @{ path; mode; session }, a split is @{ split; ratio; a; b } (a = left/top).
+# session is the pane's conversation, which it continues when reopened.
 
 function Get-Layout($ctl, $tab) {
     if ($ctl -is [System.Windows.Forms.SplitContainer]) {
@@ -4949,7 +4991,7 @@ function Get-Layout($ctl, $tab) {
         }
     }
     $pane = $tab.Panes | Where-Object { $_.Frame -eq $ctl } | Select-Object -First 1
-    return @{ path = $pane.Project.Path; mode = $pane.Mode }
+    return @{ path = $pane.Project.Path; mode = $pane.Mode; session = (Get-PaneSessionId $pane) }
 }
 
 function Save-Session {
@@ -4978,7 +5020,7 @@ function Resolve-Layout($node) {
         return @{ split = "$($node.split)"; ratio = $ratio; a = $a; b = $b }
     }
     $p = Get-ProjectAt $node.path
-    if ($p) { return @{ proj = $p; mode = $node.mode } }   # no mode (saved by an older version): the Chat view setting
+    if ($p) { return @{ proj = $p; mode = $node.mode; session = $node.session } }   # no mode (saved by an older version): the Chat view setting
     return $null
 }
 
@@ -4991,7 +5033,7 @@ function Get-FirstLeaf($node) {
 function Build-Layout($node, $pane) {
     if (-not $node.split) { return $node }
     $leaf = Get-FirstLeaf $node.b
-    $new = Split-Pane $pane $node.split $leaf.proj $leaf.mode
+    $new = Split-Pane $pane $node.split $leaf.proj $leaf.mode $leaf.session
     if (-not $new) { return (Build-Layout $node.a $pane) }   # that side's console failed to start: leave it out
     $a = Build-Layout $node.a $pane
     $b = Build-Layout $node.b $new
@@ -5016,7 +5058,7 @@ function Restore-Session {
             if (-not $node) { continue }
             $lblStatus.Text = "Reopening tabs from last time$Ell"
             $leaf = Get-FirstLeaf $node
-            $first = Open-InNewTab $leaf.proj $leaf.mode
+            $first = Open-InNewTab $leaf.proj $leaf.mode $leaf.session
             if (-not $first) { continue }
             $tab = $first.Tab
             $built = Build-Layout $node $first
