@@ -76,6 +76,10 @@ Claude's replies as formatted text with code blocks, and tool use folded into li
 from (one or several, as the question allows) and a box for your own answer; **Skip** declines to answer.
 
 - **Enter** sends and **Shift+Enter** starts a new line. Type **/** for a list of commands.
+- Type **@** to mention a file or folder of the project: the list narrows as you type, and **Tab** or **Enter** picks.
+  Claude gets the file with your message.
+- Start a message with **!** to run it as a shell command in the project folder (Git Bash, or PowerShell without it).
+  The output shows in the chat, **Esc** stops a command, and Claude sees the command and its output with your next message.
 - **Up** and **Down** go back and forth through the messages you've sent (including those of a reopened
   conversation), and **Shift+Tab** cycles the permission mode, as in the terminal.
 - Paste an image (**Ctrl+V**, e.g. a screenshot or a copied image file) or drop image files on the message box to

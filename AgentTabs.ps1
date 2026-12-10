@@ -3242,8 +3242,367 @@ public class ComposerInput : TextBox {
     protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); if (TextLength <= 1) Invalidate(); }
 }
 
+// ------------------------------------------------------------------ @ file mentions
+// The files and folders of a project for "@" completion: git ls-files when it's a repo (so .gitignore applies), else a
+// walk that skips build and dependency folders. Built on a worker thread, cached per folder and refreshed after 30 s.
+public static class FileIndex {
+    class Entry { public string[] Paths; public DateTime Built; public bool Building; }
+    static readonly Dictionary<string, Entry> cache = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+    static readonly object gate = new object();
+    static readonly HashSet<string> Skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+        "node_modules", "bin", "obj", "dist", "build", "out", "target", "packages", "__pycache__", "venv", "coverage" };
+    const int MaxEntries = 50000;
+
+    // Relative paths with '/', folders ending in '/'; null until the first build is done, then ready() runs (on a worker thread).
+    public static string[] Get(string dir, Action ready) {
+        lock (gate) {
+            Entry e;
+            if (!cache.TryGetValue(dir, out e)) { e = new Entry(); cache[dir] = e; }
+            if ((e.Paths == null || (DateTime.Now - e.Built).TotalSeconds > 30) && !e.Building) {
+                e.Building = true;
+                Entry entry = e;
+                var t = new Thread(() => {
+                    string[] paths;
+                    try { paths = Build(dir); } catch (Exception) { paths = new string[0]; }
+                    bool first;
+                    lock (gate) { first = entry.Paths == null; entry.Paths = paths; entry.Built = DateTime.Now; entry.Building = false; }
+                    if (first && ready != null) ready();
+                });
+                t.IsBackground = true;
+                t.Start();
+            }
+            return e.Paths;
+        }
+    }
+
+    static string[] Build(string dir) {
+        var files = GitFiles(dir) ?? WalkFiles(dir);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var list = new List<string>();
+        foreach (string f in files) {
+            for (int i = f.IndexOf('/'); i > 0; i = f.IndexOf('/', i + 1)) { string d = f.Substring(0, i + 1); if (seen.Add(d)) list.Add(d); }
+            if (seen.Add(f)) list.Add(f);
+            if (list.Count >= MaxEntries) break;
+        }
+        return list.ToArray();
+    }
+
+    static List<string> GitFiles(string dir) {
+        try {
+            var si = new ProcessStartInfo("git", "ls-files -co --exclude-standard -z");
+            si.UseShellExecute = false; si.CreateNoWindow = true; si.WorkingDirectory = dir;
+            si.RedirectStandardOutput = true; si.RedirectStandardError = true; si.StandardOutputEncoding = Encoding.UTF8;
+            using (var p = Process.Start(si)) {
+                p.ErrorDataReceived += (s, e) => { };
+                p.BeginErrorReadLine();
+                string all = p.StandardOutput.ReadToEnd();
+                if (!p.WaitForExit(10000)) { try { p.Kill(); } catch (Exception) { } return null; }
+                if (p.ExitCode != 0) return null;
+                var res = new List<string>();
+                foreach (string s in all.Split('\0')) if (s.Length > 0) res.Add(s);
+                return res;
+            }
+        } catch (Exception) { return null; }
+    }
+
+    static List<string> WalkFiles(string root) {
+        var res = new List<string>();
+        var queue = new Queue<string>();
+        queue.Enqueue("");
+        while (queue.Count > 0 && res.Count < MaxEntries) {
+            string rel = queue.Dequeue();
+            string full = rel.Length == 0 ? root : Path.Combine(root, rel);
+            try {
+                foreach (string d in Directory.GetDirectories(full)) {
+                    string name = Path.GetFileName(d);
+                    if (name.StartsWith(".") || Skip.Contains(name)) continue;
+                    queue.Enqueue(rel + name + "/");
+                }
+                foreach (string f in Directory.GetFiles(full)) res.Add(rel + Path.GetFileName(f));
+            } catch (Exception) { }
+        }
+        return res;
+    }
+
+    static bool Subsequence(string s, string q) {
+        int j = 0;
+        for (int i = 0; i < s.Length && j < q.Length; i++) if (s[i] == q[j]) j++;
+        return j == q.Length;
+    }
+
+    // The best matches for q: path starts with it, then the name does, the name contains it, the path does, and
+    // its letters in order. With no query, the top-level entries.
+    public static List<string> Find(string[] paths, string q, int max) {
+        q = (q ?? "").Replace('\\', '/').ToLowerInvariant();
+        var scored = new List<KeyValuePair<int, string>>();
+        foreach (string p in paths) {
+            string lp = p.ToLowerInvariant();
+            string trimmed = lp.TrimEnd('/');
+            int score;
+            if (q.Length == 0) score = trimmed.IndexOf('/') < 0 ? (p.EndsWith("/") ? 0 : 1) : -1;
+            else {
+                string name = trimmed.Substring(trimmed.LastIndexOf('/') + 1);
+                if (lp.StartsWith(q)) score = 0;
+                else if (name.StartsWith(q)) score = 1;
+                else if (name.Contains(q)) score = 2;
+                else if (lp.Contains(q)) score = 3;
+                else if (Subsequence(lp, q)) score = 4;
+                else score = -1;
+            }
+            if (score >= 0 && lp != q) scored.Add(new KeyValuePair<int, string>(score, p));   // not the folder just completed
+        }
+        scored.Sort((a, b) => a.Key != b.Key ? a.Key.CompareTo(b.Key) :
+                              a.Value.Length != b.Value.Length ? a.Value.Length.CompareTo(b.Value.Length) :
+                              string.Compare(a.Value, b.Value, StringComparison.OrdinalIgnoreCase));
+        var res = new List<string>();
+        for (int i = 0; i < scored.Count && i < max; i++) res.Add(scored[i].Value);
+        return res;
+    }
+}
+
+// ------------------------------------------------------------------ ! shell commands
+public static class Shells {
+    static string bash;
+    static bool looked;
+
+    // Git for Windows' bash, which Claude Code uses too (never WSL's bash in System32); null if there is none.
+    public static string GitBash() {
+        if (looked) return bash;
+        looked = true;
+        string env = Environment.GetEnvironmentVariable("CLAUDE_CODE_GIT_BASH_PATH");
+        if (!string.IsNullOrEmpty(env) && File.Exists(env)) return bash = env;
+        foreach (string d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';')) {
+            try {
+                if (d.Trim().Length == 0 || !File.Exists(Path.Combine(d.Trim(), "git.exe"))) continue;
+                string b = Path.GetFullPath(Path.Combine(d.Trim(), "..", "bin", "bash.exe"));
+                if (File.Exists(b)) return bash = b;
+            } catch (Exception) { }
+        }
+        foreach (string root in new[] { Environment.GetEnvironmentVariable("ProgramW6432"), Environment.GetEnvironmentVariable("ProgramFiles"),
+                                         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs") }) {
+            if (string.IsNullOrEmpty(root)) continue;
+            string b = Path.Combine(root, "Git", "bin", "bash.exe");
+            if (File.Exists(b)) return bash = b;
+        }
+        return null;
+    }
+
+    // One argument for a Windows command line (the rules CommandLineToArgvW and the C runtime use).
+    public static string Quote(string a) {
+        var sb = new StringBuilder("\"");
+        int slashes = 0;
+        foreach (char c in a) {
+            if (c == '\\') { slashes++; continue; }
+            if (c == '"') { sb.Append('\\', slashes * 2 + 1); sb.Append('"'); }
+            else { sb.Append('\\', slashes); sb.Append(c); }
+            slashes = 0;
+        }
+        sb.Append('\\', slashes * 2);
+        return sb.Append('"').ToString();
+    }
+}
+
+// A "!" command: "$ command", its output (live while it runs) and how it ended. Its Context() goes to Claude with the
+// next message, in the tags the terminal uses for the same thing.
+public class BashBlock : ChatBlock {
+    public readonly string Command;
+    public event EventHandler Finished;
+    readonly ChatText output;
+    readonly StringBuilder all = new StringBuilder(), stdout = new StringBuilder(), stderr = new StringBuilder();
+    readonly object gate = new object();
+    readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+    readonly bool live;
+    Process proc;
+    string shell = "";
+    bool running, exited, dirty, killed, expanded, hotMore, truncated;
+    int exitCode;
+    DateTime started;
+    Rectangle moreRect;
+    const int Pad = 14, HeadH = 26, FoldLines = 30, MaxChars = 30000;
+    static readonly Regex Ansi = new Regex(@"\x1B\[[0-9;?]*[ -/]*[@-~]|\x1B\][^\x07]*\x07");
+    static readonly Font Mono = new Font(ChatFonts.MonoFace, 9.5f);
+
+    // live: run here (Start); otherwise one shown from a transcript (SetOutput).
+    public BashBlock(string command, bool live) {
+        Command = command ?? "";
+        this.live = live;
+        TopGap = 16;
+        output = NewText(ChatColors.CodeBg);
+        output.Visible = false;
+        timer.Interval = 200;
+        timer.Tick += (s, e) => Tick();
+    }
+
+    public bool Running { get { return running; } }
+
+    public void Start(string dir) {
+        var si = new ProcessStartInfo();
+        si.UseShellExecute = false; si.CreateNoWindow = true;
+        si.RedirectStandardOutput = true; si.RedirectStandardError = true; si.RedirectStandardInput = true;
+        si.StandardOutputEncoding = Encoding.UTF8; si.StandardErrorEncoding = Encoding.UTF8;
+        si.WorkingDirectory = dir != null && Directory.Exists(dir) ? dir : Environment.CurrentDirectory;
+        string b = Shells.GitBash();
+        if (b != null) { si.FileName = b; si.Arguments = "-c " + Shells.Quote(Command); shell = "bash"; }
+        else {
+            si.FileName = "powershell.exe";
+            si.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " +
+                Convert.ToBase64String(Encoding.Unicode.GetBytes("[Console]::OutputEncoding = [Text.Encoding]::UTF8\n" + Command));
+            shell = "PowerShell";
+        }
+        si.EnvironmentVariables["NO_COLOR"] = "1";
+        proc = new Process();
+        proc.StartInfo = si;
+        proc.EnableRaisingEvents = true;
+        proc.OutputDataReceived += (s, e) => Append(e.Data, false);
+        proc.ErrorDataReceived += (s, e) => Append(e.Data, true);
+        Process p = proc;
+        proc.Exited += (s, e) => {
+            try { p.WaitForExit(); } catch (Exception) { }   // until the output streams are drained too
+            lock (gate) { try { exitCode = p.ExitCode; } catch (Exception) { exitCode = -1; } exited = true; }
+        };
+        started = DateTime.Now;
+        running = true;
+        try {
+            proc.Start();
+            try { proc.StandardInput.Close(); } catch (Exception) { }   // a command that reads input gets end-of-file
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+        } catch (Exception ex) {
+            lock (gate) { all.Append("Couldn't start " + shell + ": " + ex.Message); stderr.Append(ex.Message); exitCode = -1; exited = true; }
+        }
+        timer.Start();
+        Changed();
+    }
+
+    void Append(string line, bool err) {
+        if (line == null) return;
+        line = Ansi.Replace(line, "");
+        lock (gate) {
+            if (all.Length >= MaxChars) { truncated = true; return; }
+            all.Append(line).Append('\n');
+            (err ? stderr : stdout).Append(line).Append('\n');
+            dirty = true;
+        }
+    }
+
+    public void Stop() {
+        if (!running || proc == null) return;
+        killed = true;
+        try {
+            var k = new ProcessStartInfo("taskkill.exe", "/T /F /PID " + proc.Id);
+            k.UseShellExecute = false; k.CreateNoWindow = true;
+            Process.Start(k);
+        } catch (Exception) { try { proc.Kill(); } catch (Exception) { } }
+    }
+
+    void Tick() {
+        bool done, show;
+        lock (gate) { done = exited; show = dirty; dirty = false; }
+        if (show || done) ShowOutput();
+        if (done) {
+            timer.Stop();
+            running = false;
+            Changed();
+            if (Finished != null) Finished(this, EventArgs.Empty);
+        } else Invalidate();   // the seconds counter
+    }
+
+    // A command and output from a transcript.
+    public void SetOutput(string outText, string errText) {
+        lock (gate) {
+            if (!string.IsNullOrEmpty(outText)) { stdout.Append(outText); all.Append(outText.TrimEnd('\n')).Append('\n'); }
+            if (!string.IsNullOrEmpty(errText)) { stderr.Append(errText); all.Append(errText.TrimEnd('\n')).Append('\n'); }
+        }
+        ShowOutput();
+        Changed();
+    }
+
+    void ShowOutput() {
+        string text;
+        lock (gate) text = all.ToString().TrimEnd('\n').TrimStart('\n');
+        if (truncated) text += "\n… (output cut off here)";
+        output.Visible = text.Length > 0;
+        if (text.Length == 0) return;
+        string[] lines = text.Split('\n');
+        if (!expanded && lines.Length > FoldLines + 4) text = string.Join("\n", lines, 0, FoldLines);
+        output.SetContent(Md.CodeRtf(text), null);
+    }
+
+    int LineCount() { lock (gate) return all.ToString().TrimEnd('\n').Split('\n').Length; }
+
+    public string Context() {
+        lock (gate) {
+            string o = stdout.ToString().TrimEnd('\n'), e = stderr.ToString().TrimEnd('\n');
+            if (truncated) o += "\n(output cut off here)";
+            if (killed) e += (e.Length > 0 ? "\n" : "") + "(stopped by the user)";
+            return "<bash-input>" + Command + "</bash-input>\n<bash-stdout>" + o + "</bash-stdout><bash-stderr>" + e + "</bash-stderr>";
+        }
+    }
+
+    public override int Arrange(int width) {
+        int y = HeadH + 6;
+        if (output.Visible) {
+            output.Location = new Point(Pad, y + 8);
+            output.Fit(width - 2 * Pad);
+            y += output.Height + 16;
+        }
+        bool folded = output.Visible && !expanded && LineCount() > FoldLines + 4;
+        moreRect = folded ? new Rectangle(Pad - 6, y - 4, TextRenderer.MeasureText("Show all " + LineCount() + " lines", ChatFonts.Small).Width + 12, 22) : Rectangle.Empty;
+        if (folded) y += 22;
+        if (live && !running) y += 20;   // the note under it
+        return y;
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        g.Clear(ChatColors.Bg);
+        var flags = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter;
+        string status;
+        Color sc = ChatColors.Faint;
+        if (running) status = "Running" + new string('.', (int)(DateTime.Now - started).TotalSeconds % 4) + "  " + (int)(DateTime.Now - started).TotalSeconds + "s";
+        else if (killed) { status = "Stopped"; sc = ChatColors.Danger; }
+        else if (live && exitCode != 0) { status = "Exit code " + exitCode; sc = ChatColors.Danger; }
+        else status = shell;
+        Size ss = TextRenderer.MeasureText(g, status, ChatFonts.Small, Size.Empty, flags);
+        TextRenderer.DrawText(g, status, ChatFonts.Small, new Rectangle(Width - ss.Width, 0, ss.Width, HeadH), sc, flags);
+        TextRenderer.DrawText(g, "!", Mono, new Rectangle(0, 0, 14, HeadH), Color.FromArgb(253, 93, 177), flags);
+        TextRenderer.DrawText(g, Command, Mono, new Rectangle(16, 0, Math.Max(10, Width - ss.Width - 28), HeadH), ChatColors.Bright, flags | TextFormatFlags.EndEllipsis);
+        int y = HeadH + 6;
+        if (output.Visible) {
+            ChatDraw.Box(g, new RectangleF(0.5f, y + 0.5f, Width - 1.5f, output.Height + 15), 8, ChatColors.CodeBg, ChatColors.BoxBorder);
+            y += output.Height + 16;
+        }
+        if (!moreRect.IsEmpty) {
+            if (hotMore) ChatDraw.Box(g, moreRect, 5, ChatColors.Hover, Color.Empty);
+            TextRenderer.DrawText(g, "Show all " + LineCount() + " lines", ChatFonts.Small, moreRect, hotMore ? ChatColors.Text : ChatColors.Link,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            y += 22;
+        }
+        if (live && !running)
+            TextRenderer.DrawText(g, "Claude sees this command and its output with your next message", ChatFonts.Small,
+                new Rectangle(0, y, Width, 20), ChatColors.Faint, flags | TextFormatFlags.EndEllipsis);
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e) {
+        base.OnMouseMove(e);
+        bool h = moreRect.Contains(e.Location);
+        if (h != hotMore) { hotMore = h; Cursor = h ? Cursors.Hand : Cursors.Default; Invalidate(); }
+    }
+    protected override void OnMouseUp(MouseEventArgs e) {
+        base.OnMouseUp(e);
+        if (e.Button != MouseButtons.Left || !moreRect.Contains(e.Location)) return;
+        expanded = true; hotMore = false; Cursor = Cursors.Default;
+        ShowOutput();
+        Changed();
+    }
+    protected override void Dispose(bool disposing) {
+        if (disposing) { timer.Dispose(); Stop(); }
+        base.Dispose(disposing);
+    }
+}
+
 public class ComposerBox : Panel {
-    public bool Lit;
+    public bool Lit, Shell;   // Shell: the message is a ! command
     public ComposerBox() {
         SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
         BackColor = ChatColors.Bg;
@@ -3251,7 +3610,8 @@ public class ComposerBox : Panel {
     }
     protected override void OnPaint(PaintEventArgs e) {
         e.Graphics.Clear(ChatColors.Bg);
-        ChatDraw.Box(e.Graphics, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 16, ChatColors.Box, Lit ? ChatColors.BoxBorderLit : ChatColors.BoxBorder);
+        Color border = Shell ? Color.FromArgb(253, 93, 177) : Lit ? ChatColors.BoxBorderLit : ChatColors.BoxBorder;
+        ChatDraw.Box(e.Graphics, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 16, ChatColors.Box, border);
     }
 }
 
@@ -3341,6 +3701,13 @@ public class ChatView : UserControl {
     bool recalling;
     const int MaxSent = 200;
 
+    // ! commands: the one running, and those finished since the last message (sent along with the next one)
+    BashBlock shellRun, lastShell;
+    readonly List<string> shellContext = new List<string>();
+    // the list above the box shows / commands, or files for an @ mention starting at fileStart
+    bool fileMode;
+    int fileStart;
+
     public string SessionId { get; private set; }
     public string Model { get; private set; }
     public bool Busy { get { return busy; } }
@@ -3368,7 +3735,7 @@ public class ChatView : UserControl {
         input.Multiline = true; input.AcceptsReturn = true; input.WordWrap = true;
         input.BorderStyle = BorderStyle.None; input.ScrollBars = ScrollBars.None;
         input.BackColor = ChatColors.Box; input.ForeColor = ChatColors.Bright; input.Font = ChatFonts.Body;
-        input.Cue = "Type / for commands, or paste an image";
+        input.Cue = "Type / for commands, @ for files, ! for a shell command";
         input.CueColor = ChatColors.Faint;
         composer.Click += (s, e) => input.Focus();
         send = new SendButton();
@@ -3461,6 +3828,10 @@ public class ChatView : UserControl {
         foreach (var im in images) {
             if (im.Data == null) continue;
             content.Add(J.Obj("type", "image", "source", J.Obj("type", "base64", "media_type", im.MediaType, "data", im.Data)));
+        }
+        if (shellContext.Count > 0 && !text.StartsWith("/")) {   // ! commands run since the last message, as the terminal reports them (a /command waits)
+            content.Add(J.Obj("type", "text", "text", string.Join("\n", shellContext.ToArray())));
+            shellContext.Clear();
         }
         if (text.Length > 0) content.Add(J.Obj("type", "text", "text", text));
         var msg = J.Obj("type", "user", "message", J.Obj("role", "user", "content", content));
@@ -3752,6 +4123,27 @@ public class ChatView : UserControl {
         if (images != null) { AddBlock(new UserBlock("", images)); lastTools = null; }
     }
 
+    static readonly Regex BashRx = new Regex(@"<bash-(input|stdout|stderr)>(.*?)</bash-\1>", RegexOptions.Singleline);
+
+    // "!" commands in a transcript: <bash-input> opens a block, <bash-stdout> / <bash-stderr> fill the last one
+    // (the terminal writes them as two messages, Agent Tabs as one).
+    void AddShellHistory(string text) {
+        string pendingOut = null;
+        foreach (Match m in BashRx.Matches(text)) {
+            string kind = m.Groups[1].Value, body = m.Groups[2].Value;
+            if (kind == "input") {
+                lastShell = new BashBlock(body.Trim(), false);
+                AddBlock(lastShell);
+                lastTools = null;
+                Remember("!" + body.Trim());
+            } else if (lastShell != null) {
+                if (kind == "stdout") pendingOut = body;
+                else { lastShell.SetOutput(pendingOut, body); pendingOut = null; }
+            }
+        }
+        if (pendingOut != null && lastShell != null) lastShell.SetOutput(pendingOut, null);
+    }
+
     static readonly Regex CommandRx = new Regex(@"<command-name>(.*?)</command-name>", RegexOptions.Singleline);
     static readonly Regex ArgsRx = new Regex(@"<command-args>(.*?)</command-args>", RegexOptions.Singleline);
 
@@ -3761,6 +4153,7 @@ public class ChatView : UserControl {
     bool AddUserText(string text, List<ChatImage> images) {
         if (string.IsNullOrEmpty(text)) return false;
         string t = text.TrimStart();
+        if (t.StartsWith("<bash-input>") || t.StartsWith("<bash-stdout>") || t.StartsWith("<bash-stderr>")) { AddShellHistory(t); return false; }
         if (t.StartsWith("<command-name>") || t.StartsWith("<command-message>")) {
             Match m = CommandRx.Match(t);
             if (!m.Success) return false;
@@ -3978,7 +4371,9 @@ public class ChatView : UserControl {
 
     void UpdateComposer() {
         send.Active = input.Text.Trim().Length > 0 || attach.Items.Count > 0;
-        send.Stop = busy && !send.Active;
+        send.Stop = (busy || shellRun != null) && !send.Active;
+        bool sh = input.Text.TrimStart().StartsWith("!");
+        if (composer.Shell != sh) { composer.Shell = sh; composer.Invalidate(); }
         send.Invalidate();
         LayoutBottom();
     }
@@ -4125,6 +4520,7 @@ public class ChatView : UserControl {
     // ---- input
     void SendOrStop() {
         if (input.Text.Trim().Length > 0 || attach.Items.Count > 0) Submit();
+        else if (shellRun != null) shellRun.Stop();
         else if (busy) Interrupt();
         input.Focus();
     }
@@ -4132,11 +4528,38 @@ public class ChatView : UserControl {
     void Submit() {
         string text = input.Text;
         if (text.Trim().Length == 0 && attach.Items.Count == 0) return;
+        if (text.TrimStart().StartsWith("!")) {
+            string cmd = text.TrimStart().Substring(1).Trim();
+            if (cmd.Length == 0) return;
+            if (shellRun != null) { AddNotice("A command is still running", "Wait for it to finish, or stop it with Esc.", true); return; }
+            Remember(text);
+            browse = -1; draft = "";
+            input.Clear();
+            slash.Visible = false;
+            RunShell(cmd);
+            return;
+        }
         Remember(text);
         browse = -1; draft = "";
         input.Clear();
         slash.Visible = false;
         SendText(text, attach.Take());
+    }
+
+    // Runs a ! command in the project folder; when it ends, it's kept for the next message to Claude.
+    void RunShell(string cmd) {
+        var b = new BashBlock(cmd, true);
+        shellRun = b;
+        b.Finished += (s, e) => {
+            if (shellRun == b) shellRun = null;
+            shellContext.Add(b.Context());
+            UpdateComposer();
+        };
+        AddBlock(b);
+        lastTools = null;
+        followTail = true;
+        b.Start(dir);
+        UpdateComposer();
     }
 
     const int MaxAttachments = 10;
@@ -4221,12 +4644,15 @@ public class ChatView : UserControl {
             e.SuppressKeyPress = true; e.Handled = true; return;
         }
         if (e.KeyCode == Keys.Enter && !e.Shift && !e.Control && !e.Alt) { e.SuppressKeyPress = true; e.Handled = true; Submit(); return; }
+        if (e.KeyCode == Keys.Escape && shellRun != null) { e.SuppressKeyPress = true; shellRun.Stop(); return; }
         if (e.KeyCode == Keys.Escape && busy) { e.SuppressKeyPress = true; Interrupt(); }
         if (e.Control && e.KeyCode == Keys.A) { input.SelectAll(); e.SuppressKeyPress = true; }
     }
 
     void UpdateSlash() {
         if (recalling) { slash.Visible = false; return; }   // a recalled /command: Up / Down keep browsing
+        if (UpdateFiles()) return;
+        fileMode = false;
         string t = input.Text;
         if (!t.StartsWith("/") || t.IndexOfAny(new[] { ' ', '\n', '\r' }) >= 0 || !input.Focused) { slash.Visible = false; return; }
         string q = t.Substring(1).ToLowerInvariant();
@@ -4244,14 +4670,52 @@ public class ChatView : UserControl {
         slash.BringToFront();
     }
 
+    // An @ mention being typed at the caret: lists matching files and folders. False when there's none.
+    bool UpdateFiles() {
+        string t = input.Text;
+        int caret = Math.Min(input.SelectionStart, t.Length);
+        int st = caret;
+        while (st > 0 && !char.IsWhiteSpace(t[st - 1])) st--;
+        if (caret <= st || t[st] != '@' || dir == null || t.TrimStart().StartsWith("!") || !input.Focused) return false;
+        string q = t.Substring(st + 1, caret - st - 1).Trim('"');
+        var paths = FileIndex.Get(dir, () => { try { BeginInvoke(new Action(UpdateSlash)); } catch (Exception) { } });
+        fileMode = true;
+        fileStart = st;
+        if (paths == null) { slash.Visible = false; return true; }   // shown once the folder is indexed
+        var hits = FileIndex.Find(paths, q, 8);
+        if (hits.Count == 0 || (hits.Count == 1 && hits[0] == q)) { slash.Visible = false; return true; }
+        slash.BeginUpdate();
+        slash.Items.Clear();
+        foreach (string h in hits) slash.Items.Add(h);
+        slash.SelectedIndex = 0;
+        slash.EndUpdate();
+        PlaceSlash();
+        slash.Visible = true;
+        slash.BringToFront();
+        return true;
+    }
+
+    void CompleteFile() {
+        string pick = (string)slash.SelectedItem;
+        string t = input.Text;
+        int end = fileStart;
+        while (end < t.Length && !char.IsWhiteSpace(t[end])) end++;
+        bool folder = pick.EndsWith("/");
+        string ins = "@" + (pick.IndexOf(' ') >= 0 ? "\"" + pick + "\"" : pick) + (folder ? "" : " ");
+        input.Text = t.Substring(0, fileStart) + ins + t.Substring(end);
+        input.SelectionStart = fileStart + ins.Length - (folder && pick.IndexOf(' ') >= 0 ? 1 : 0);
+        if (folder) UpdateSlash(); else slash.Visible = false;   // a folder: carry on into it
+    }
+
     void PlaceSlash() {
         int h = slash.Items.Count * slash.ItemHeight + 2;
-        int w = Math.Min(composer.Width, 420);
+        int w = Math.Min(composer.Width, fileMode ? 560 : 420);
         slash.SetBounds(bottom.Left + composer.Left, bottom.Top + composer.Top - h - 6, w, h);
     }
 
     void CompleteSlash(bool andSend) {
         if (slash.SelectedIndex < 0) return;
+        if (fileMode) { CompleteFile(); return; }   // Enter completes a file, it doesn't send
         string cmd = "/" + slash.SelectedItem;
         slash.Visible = false;
         if (andSend) { input.Clear(); Remember(cmd); browse = -1; draft = ""; SendText(cmd); return; }
@@ -4264,8 +4728,10 @@ public class ChatView : UserControl {
         bool sel = (e.State & DrawItemState.Selected) != 0;
         using (var b = new SolidBrush(sel ? ChatColors.Hover : ChatColors.Box)) e.Graphics.FillRectangle(b, e.Bounds);
         var r = new Rectangle(e.Bounds.X + 12, e.Bounds.Y, e.Bounds.Width - 16, e.Bounds.Height);
-        TextRenderer.DrawText(e.Graphics, "/" + slash.Items[e.Index], ChatFonts.Body, r, sel ? ChatColors.Bright : ChatColors.Text,
-            TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+        string item = (string)slash.Items[e.Index];
+        TextRenderer.DrawText(e.Graphics, fileMode ? item : "/" + item, ChatFonts.Body, r, sel ? ChatColors.Bright : ChatColors.Text,
+            TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine |
+            (fileMode ? TextFormatFlags.PathEllipsis : TextFormatFlags.EndEllipsis));
     }
 
     protected override void Dispose(bool disposing) {
