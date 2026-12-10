@@ -163,6 +163,52 @@ public static class ConsoleDock {
         return found;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct STARTUPINFO {
+        public int cb; public string lpReserved, lpDesktop, lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateProcess(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags,
+                                     IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+
+    // Starts a hidden conhost.exe running 'command'. The console takes its settings (colours, font) from
+    // HKCU\Console\<title>, so a title of our own gives the docked consoles a look of their own.
+    public static System.Diagnostics.Process StartConsole(string command, string dir, string title) {
+        var si = new STARTUPINFO();
+        si.cb = Marshal.SizeOf(si); si.lpTitle = title;
+        si.dwFlags = 1; si.wShowWindow = 0;   // STARTF_USESHOWWINDOW, SW_HIDE
+        string exe = System.IO.Path.Combine(Environment.SystemDirectory, "conhost.exe");
+        PROCESS_INFORMATION pi;
+        if (!CreateProcess(exe, new StringBuilder("\"" + exe + "\" " + command), IntPtr.Zero, IntPtr.Zero, false, 0,
+                           IntPtr.Zero, dir, ref si, out pi))
+            throw new System.ComponentModel.Win32Exception();
+        try { return System.Diagnostics.Process.GetProcessById(pi.dwProcessId); }   // our handle keeps the id from being reused
+        finally { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hwnd, out RECT r);
+
+    // Places a docked console at x,y with a client area of w x h. The window is made wider by its scroll bar
+    // so that falls outside the pane and is clipped away (the mouse wheel still scrolls): a light classic
+    // scroll bar can't be themed from another process.
+    public static void Fit(IntPtr hwnd, int x, int y, int w, int h) {
+        w = Math.Max(1, w); h = Math.Max(1, h);
+        MoveWindow(hwnd, x, y, Math.Max(1, w - 1), h, false);   // conhost only paints after a real size change
+        MoveWindow(hwnd, x, y, w, h, false);
+        RECT wr, cr;
+        int extra = 0, extraH = 0;
+        if (GetWindowRect(hwnd, out wr) && GetClientRect(hwnd, out cr)) {
+            extra  = Math.Max(0, Math.Min(64, (wr.Right - wr.Left) - cr.Right));
+            extraH = Math.Max(0, Math.Min(64, (wr.Bottom - wr.Top) - cr.Bottom));
+        }
+        MoveWindow(hwnd, x, y, w + extra, h + extraH, true);
+    }
+
     // Strip the frame, make it a child of 'parent' and show it.
     public static void Embed(IntPtr child, IntPtr parent) {
         const long WS_POPUP = 0x80000000L, WS_CHILD = 0x40000000L, WS_CAPTION = 0x00C00000L,
@@ -438,7 +484,7 @@ public class KeyWatcher : IDisposable {
     }
 }
 
-public enum Glyph { Close, Add, SplitRight, SplitDown, Chevron, More, Search, Home, Files, Terminal, Gear, Refresh, Folder }
+public enum Glyph { Close, Add, SplitRight, SplitDown, Chevron, More, Search, Home, Files, Terminal, Gear, Refresh, Folder, Chat }
 
 public static class Glyphs {
     public static GraphicsPath Round(Rectangle r, int radius, bool bottomCorners) {
@@ -555,6 +601,11 @@ public static class Glyphs {
                 }
                 case Glyph.Folder:
                     g.DrawPolygon(pen, new[] { P(0f, .14f), P(.38f, .14f), P(.50f, .28f), P(1f, .28f), P(1f, .88f), P(0f, .88f) });
+                    break;
+                case Glyph.Chat:   // speech bubble with a tail at the lower left
+                    using (var path = Round(Rectangle.Round(new RectangleF(ox, oy + S * .06f, S, S * .66f)), (int)Math.Max(2, S / 5), true))
+                        g.DrawPath(pen, path);
+                    g.DrawLines(pen, new[] { P(.24f, .72f), P(.20f, .96f), P(.48f, .72f) });
                     break;
             }
         }
@@ -1060,6 +1111,2060 @@ public class DarkMenuColors : ProfessionalColorTable {
 }
 '@
 
+# Chat view: the Claude-app style alternative to a docked console. It runs "claude -p" with stream-json in and out,
+# shows the conversation as formatted messages and answers permission prompts with buttons.
+Import-Type 'chat' -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Forms;
+
+// Chat view: a Claude-app style conversation driven by "claude -p" in stream-json mode.
+// C# 5 only (Windows PowerShell compiles this with the .NET Framework compiler).
+
+public static class ChatColors {
+    public static readonly Color Bg           = Color.FromArgb(31, 31, 31);
+    public static readonly Color Text         = Color.FromArgb(222, 222, 218);
+    public static readonly Color Bright       = Color.FromArgb(244, 244, 240);
+    public static readonly Color Muted        = Color.FromArgb(158, 158, 152);
+    public static readonly Color Faint        = Color.FromArgb(118, 118, 113);
+    public static readonly Color Bubble       = Color.FromArgb(46, 46, 44);
+    public static readonly Color Box          = Color.FromArgb(39, 39, 38);
+    public static readonly Color BoxBorder    = Color.FromArgb(62, 62, 60);
+    public static readonly Color BoxBorderLit = Color.FromArgb(92, 92, 88);
+    public static readonly Color CodeBg       = Color.FromArgb(24, 24, 23);
+    public static readonly Color CodeText     = Color.FromArgb(214, 214, 208);
+    public static readonly Color InlineCodeBg = Color.FromArgb(52, 52, 50);
+    public static readonly Color Link         = Color.FromArgb(122, 172, 255);
+    public static readonly Color Accent       = Color.FromArgb(217, 119, 87);    // Claude orange
+    public static readonly Color AccentHot    = Color.FromArgb(230, 136, 105);
+    public static readonly Color Danger       = Color.FromArgb(235, 110, 105);
+    public static readonly Color Hover        = Color.FromArgb(52, 52, 50);
+}
+
+public static class ChatFonts {
+    public static readonly Font Body  = new Font("Segoe UI", 10.5f);
+    public static readonly Font Small = new Font("Segoe UI", 9f);
+    public static readonly Font Bold  = new Font("Segoe UI Semibold", 10.5f);
+    public static readonly string MonoFace = Installed("Cascadia Mono") ? "Cascadia Mono" : "Consolas";
+    static bool Installed(string face) {
+        try { using (var f = new Font(face, 10f)) return string.Equals(f.Name, face, StringComparison.OrdinalIgnoreCase); }
+        catch (Exception) { return false; }
+    }
+}
+
+public static class ChatDraw {
+    public static GraphicsPath Round(RectangleF r, float radius) {
+        var p = new GraphicsPath();
+        float d = Math.Min(radius * 2, Math.Min(r.Width, r.Height));
+        if (d < 1) { p.AddRectangle(r); return p; }
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+    public static void Box(Graphics g, RectangleF r, float radius, Color fill, Color border) {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var path = Round(r, radius)) {
+            if (fill.A > 0) using (var b = new SolidBrush(fill)) g.FillPath(b, path);
+            if (border.A > 0) using (var p = new Pen(border)) g.DrawPath(p, path);
+        }
+    }
+    public static void Chevron(Graphics g, float x, float cy, bool down, Color c) {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var p = new Pen(c, 1.4f)) {
+            p.StartCap = LineCap.Round; p.EndCap = LineCap.Round; p.LineJoin = LineJoin.Round;
+            if (down) g.DrawLines(p, new[] { new PointF(x, cy - 2), new PointF(x + 4, cy + 2), new PointF(x + 8, cy - 2) });
+            else g.DrawLines(p, new[] { new PointF(x + 2, cy - 4), new PointF(x + 6, cy), new PointF(x + 2, cy + 4) });
+        }
+    }
+}
+
+// ------------------------------------------------------------------ JSON
+public static class J {
+    public static object Parse(string s) { int i = 0; object v = Value(s, ref i); return v; }
+
+    static void Ws(string s, ref int i) { while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++; }
+
+    static object Value(string s, ref int i) {
+        Ws(s, ref i);
+        if (i >= s.Length) throw new FormatException("Unexpected end");
+        char c = s[i];
+        if (c == '{') {
+            var d = new Dictionary<string, object>();
+            i++; Ws(s, ref i);
+            if (s[i] == '}') { i++; return d; }
+            while (true) {
+                Ws(s, ref i);
+                string k = Str(s, ref i);
+                Ws(s, ref i);
+                if (s[i] != ':') throw new FormatException("Expected :");
+                i++;
+                d[k] = Value(s, ref i);
+                Ws(s, ref i);
+                if (s[i] == ',') { i++; continue; }
+                if (s[i] == '}') { i++; return d; }
+                throw new FormatException("Expected }");
+            }
+        }
+        if (c == '[') {
+            var l = new List<object>();
+            i++; Ws(s, ref i);
+            if (s[i] == ']') { i++; return l; }
+            while (true) {
+                l.Add(Value(s, ref i));
+                Ws(s, ref i);
+                if (s[i] == ',') { i++; continue; }
+                if (s[i] == ']') { i++; return l; }
+                throw new FormatException("Expected ]");
+            }
+        }
+        if (c == '"') return Str(s, ref i);
+        if (string.CompareOrdinal(s, i, "true", 0, 4) == 0) { i += 4; return true; }
+        if (string.CompareOrdinal(s, i, "false", 0, 5) == 0) { i += 5; return false; }
+        if (string.CompareOrdinal(s, i, "null", 0, 4) == 0) { i += 4; return null; }
+        int st = i;
+        while (i < s.Length && "+-0123456789.eE".IndexOf(s[i]) >= 0) i++;
+        if (st == i) throw new FormatException("Bad value");
+        return double.Parse(s.Substring(st, i - st), CultureInfo.InvariantCulture);
+    }
+
+    static string Str(string s, ref int i) {
+        if (s[i] != '"') throw new FormatException("Expected string");
+        i++;
+        var sb = new StringBuilder();
+        while (true) {
+            char c = s[i++];
+            if (c == '"') break;
+            if (c != '\\') { sb.Append(c); continue; }
+            char e = s[i++];
+            switch (e) {
+                case 'n': sb.Append('\n'); break;
+                case 't': sb.Append('\t'); break;
+                case 'r': sb.Append('\r'); break;
+                case 'b': sb.Append('\b'); break;
+                case 'f': sb.Append('\f'); break;
+                case 'u': sb.Append((char)Convert.ToInt32(s.Substring(i, 4), 16)); i += 4; break;
+                default: sb.Append(e); break;
+            }
+        }
+        return sb.ToString();
+    }
+
+    public static object Get(object o, string key) {
+        var d = o as Dictionary<string, object>;
+        object v;
+        return d != null && d.TryGetValue(key, out v) ? v : null;
+    }
+    public static string S(object o, string key) { return Get(o, key) as string; }
+    public static bool B(object o, string key) { object v = Get(o, key); return v is bool && (bool)v; }
+    public static Dictionary<string, object> D(object o, string key) { return Get(o, key) as Dictionary<string, object>; }
+    public static List<object> L(object o, string key) { return Get(o, key) as List<object>; }
+
+    public static Dictionary<string, object> Obj(params object[] kv) {
+        var d = new Dictionary<string, object>();
+        for (int i = 0; i + 1 < kv.Length; i += 2) d[(string)kv[i]] = kv[i + 1];
+        return d;
+    }
+
+    public static string Write(object v) { var sb = new StringBuilder(); W(sb, v); return sb.ToString(); }
+
+    static void W(StringBuilder sb, object v) {
+        if (v == null) sb.Append("null");
+        else if (v is string) Q(sb, (string)v);
+        else if (v is bool) sb.Append((bool)v ? "true" : "false");
+        else if (v is double) sb.Append(((double)v).ToString("R", CultureInfo.InvariantCulture));
+        else if (v is int || v is long) sb.Append(Convert.ToString(v, CultureInfo.InvariantCulture));
+        else if (v is Dictionary<string, object>) {
+            sb.Append('{');
+            bool first = true;
+            foreach (var kv in (Dictionary<string, object>)v) {
+                if (!first) sb.Append(',');
+                first = false;
+                Q(sb, kv.Key); sb.Append(':'); W(sb, kv.Value);
+            }
+            sb.Append('}');
+        } else if (v is System.Collections.IList) {
+            sb.Append('[');
+            bool first = true;
+            foreach (object x in (System.Collections.IList)v) {
+                if (!first) sb.Append(',');
+                first = false;
+                W(sb, x);
+            }
+            sb.Append(']');
+        } else Q(sb, v.ToString());
+    }
+
+    static void Q(StringBuilder sb, string s) {
+        sb.Append('"');
+        foreach (char c in s) {
+            switch (c) {
+                case '"': sb.Append("\\\""); break;
+                case '\\': sb.Append("\\\\"); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default:
+                    if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("x4")); else sb.Append(c);
+                    break;
+            }
+        }
+        sb.Append('"');
+    }
+}
+
+// ------------------------------------------------------------------ the claude process
+public class ClaudeMessageEventArgs : EventArgs {
+    public readonly Dictionary<string, object> Data;
+    public ClaudeMessageEventArgs(Dictionary<string, object> data) { Data = data; }
+}
+
+// Runs claude with piped stdio. Output lines are parsed on a background thread and raised on the UI thread.
+public class ClaudeProcess {
+    static Control marshal;   // created on the UI thread; its BeginInvoke brings events back there
+    Process proc;
+    StreamWriter input;
+    readonly StringBuilder errors = new StringBuilder();
+    public event EventHandler<ClaudeMessageEventArgs> Message;
+    public event EventHandler Exited;
+    public int ExitCode;
+
+    public static void Init() {
+        if (marshal == null) { marshal = new Control(); marshal.CreateControl(); }
+    }
+
+    public bool Running { get { try { return proc != null && !proc.HasExited; } catch (Exception) { return false; } } }
+    public string ErrorText { get { lock (errors) return errors.ToString(); } }
+
+    public static string FindClaude() {
+        var dirs = new List<string>((Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'));
+        dirs.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local\\bin"));
+        foreach (string raw in dirs) {
+            string d = raw.Trim().Trim('"');
+            if (d.Length == 0) continue;
+            foreach (string ext in new[] { ".exe", ".cmd", ".bat" }) {
+                try {
+                    string f = Path.Combine(d, "claude" + ext);
+                    if (File.Exists(f)) return f;
+                } catch (Exception) { }
+            }
+        }
+        return null;
+    }
+
+    public void Start(string args, string dir) {
+        Init();
+        string exe = FindClaude();
+        if (exe == null) throw new FileNotFoundException("Claude Code (claude) wasn't found on your PATH.");
+        var si = new ProcessStartInfo();
+        if (exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) { si.FileName = exe; si.Arguments = args; }
+        else {
+            si.FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
+            si.Arguments = "/d /s /c \"\"" + exe + "\" " + args + "\"";
+        }
+        si.WorkingDirectory = dir;
+        si.UseShellExecute = false; si.CreateNoWindow = true;
+        si.RedirectStandardInput = true; si.RedirectStandardOutput = true; si.RedirectStandardError = true;
+        si.StandardOutputEncoding = new UTF8Encoding(false);
+        si.StandardErrorEncoding = new UTF8Encoding(false);
+        lock (errors) errors.Length = 0;
+        var p = Process.Start(si);
+        proc = p;
+        input = new StreamWriter(p.StandardInput.BaseStream, new UTF8Encoding(false));
+        input.NewLine = "\n";
+        input.AutoFlush = true;
+
+        var outThread = new Thread(() => {
+            try {
+                string line;
+                while ((line = p.StandardOutput.ReadLine()) != null) {
+                    if (line.Length == 0 || line[0] != '{') continue;
+                    Dictionary<string, object> m;
+                    try { m = J.Parse(line) as Dictionary<string, object>; } catch (Exception) { continue; }
+                    if (m == null) continue;
+                    Post(p, () => { if (Message != null) Message(this, new ClaudeMessageEventArgs(m)); });
+                }
+            } catch (Exception) { }
+            try { p.WaitForExit(); } catch (Exception) { }
+            Post(p, () => {
+                try { ExitCode = p.ExitCode; } catch (Exception) { }
+                if (Exited != null) Exited(this, EventArgs.Empty);
+            });
+        });
+        outThread.IsBackground = true;
+        outThread.Start();
+
+        var errThread = new Thread(() => {
+            try {
+                string l;
+                while ((l = p.StandardError.ReadLine()) != null)
+                    lock (errors) {
+                        errors.AppendLine(l);
+                        if (errors.Length > 8000) errors.Remove(0, errors.Length - 8000);
+                    }
+            } catch (Exception) { }
+        });
+        errThread.IsBackground = true;
+        errThread.Start();
+    }
+
+    // Events of a process that was since replaced or killed are dropped.
+    void Post(Process p, Action a) {
+        try { marshal.BeginInvoke(new Action(() => { if (p == proc) a(); })); } catch (Exception) { }
+    }
+
+    public bool Send(string json) {
+        try {
+            if (!Running) return false;
+            input.WriteLine(json);
+            return true;
+        } catch (Exception) { return false; }
+    }
+
+    public void CloseInput() { try { if (input != null) input.Close(); } catch (Exception) { } }
+
+    public bool WaitForExit(int ms) {
+        var p = proc;
+        if (p == null) return true;
+        try { return p.WaitForExit(ms); } catch (Exception) { return true; }
+    }
+
+    public void Kill() {
+        var p = proc;
+        proc = null;
+        if (p == null) return;
+        try { if (!p.HasExited) KillTree(p.Id); } catch (Exception) { }
+    }
+
+    public static void KillTree(int pid) {
+        try {
+            var k = new ProcessStartInfo("taskkill.exe", "/T /F /PID " + pid);
+            k.UseShellExecute = false; k.CreateNoWindow = true;
+            using (var t = Process.Start(k)) t.WaitForExit(3000);
+        } catch (Exception) { }
+    }
+}
+
+// ------------------------------------------------------------------ markdown -> RTF
+public enum SegKind { Text, Code, Table }
+public class MdSegment { public SegKind Kind; public string Text; public string Lang; }
+
+public static class Md {
+    public const int BodyFs = 21;   // half-points: 10.5 pt
+    public const int LineSpacing = 336;   // \sl in 240ths of a line: 1.4 lines
+    static readonly Regex LinkRx   = new Regex(@"\G\[([^\]\n]+)\]\(([^)\s]+)\)");
+    static readonly Regex HeadRx   = new Regex(@"^(#{1,6})\s+(.*)$");
+    static readonly Regex BulletRx = new Regex(@"^[-*+]\s+(?:\[([ xX])\]\s+)?(.*)$");
+    static readonly Regex NumRx    = new Regex(@"^(\d{1,3})[.)]\s+(.*)$");
+    static readonly Regex RuleRx   = new Regex(@"^(?:-{3,}|\*{3,}|_{3,})$");
+    static readonly Regex TableRuleRx = new Regex(@"^\|?[\s:\-|]+\|?$");
+
+    // Splits markdown into prose, fenced code and tables.
+    public static List<MdSegment> Split(string md) {
+        var segs = new List<MdSegment>();
+        string[] lines = (md ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        var buf = new StringBuilder();
+        Action flush = () => {
+            if (buf.ToString().Trim().Length > 0) segs.Add(new MdSegment { Kind = SegKind.Text, Text = buf.ToString() });
+            buf.Length = 0;
+        };
+        for (int i = 0; i < lines.Length; i++) {
+            string l = lines[i], t = l.TrimStart();
+            if (t.StartsWith("```") || t.StartsWith("~~~")) {
+                flush();
+                string fence = t.Substring(0, 3);
+                string lang = t.Substring(3).Trim();
+                int indent = l.Length - t.Length;
+                var code = new StringBuilder();
+                for (i++; i < lines.Length; i++) {
+                    if (lines[i].TrimStart().StartsWith(fence)) break;
+                    string cl = lines[i];
+                    int k = 0;
+                    while (k < indent && k < cl.Length && cl[k] == ' ') k++;
+                    code.Append(cl.Substring(k)).Append('\n');
+                }
+                segs.Add(new MdSegment { Kind = SegKind.Code, Text = code.ToString().TrimEnd('\n'), Lang = lang });
+                continue;
+            }
+            if (t.StartsWith("|") && i + 1 < lines.Length && lines[i + 1].Contains("-") && TableRuleRx.IsMatch(lines[i + 1].Trim())) {
+                flush();
+                var tb = new StringBuilder();
+                for (; i < lines.Length && lines[i].TrimStart().StartsWith("|"); i++) tb.Append(lines[i]).Append('\n');
+                i--;
+                segs.Add(new MdSegment { Kind = SegKind.Table, Text = tb.ToString() });
+                continue;
+            }
+            buf.Append(l).Append('\n');
+        }
+        flush();
+        return segs;
+    }
+
+    static string C(Color c) { return "\\red" + c.R + "\\green" + c.G + "\\blue" + c.B + ";"; }
+
+    // Colour table: 1 text, 2 muted, 3 code, 4 inline code background, 5 link, 6 bright, 7 danger
+    public static string Header() {
+        return "{\\rtf1\\ansi\\ansicpg1252\\deff0\\uc1{\\fonttbl{\\f0\\fswiss Segoe UI;}{\\f1\\fmodern " + ChatFonts.MonoFace +
+               ";}{\\f2\\fswiss Segoe UI Semibold;}}{\\colortbl ;" + C(ChatColors.Text) + C(ChatColors.Muted) + C(ChatColors.CodeText) +
+               C(ChatColors.InlineCodeBg) + C(ChatColors.Link) + C(ChatColors.Bright) + C(ChatColors.Danger) + "}\\viewkind4\\uc1 ";
+    }
+
+    public static void Esc(StringBuilder r, string s) {
+        if (s == null) return;
+        foreach (char c in s) {
+            if (c == '\\' || c == '{' || c == '}') r.Append('\\').Append(c);
+            else if (c == '\n') r.Append("\\line ");
+            else if (c == '\t') r.Append("\\tab ");
+            else if (c < 0x20) { }
+            else if (c > 127) r.Append("\\u").Append((int)(short)c).Append('?');
+            else r.Append(c);
+        }
+    }
+
+    public static string StripMarks(string s) {
+        s = Regex.Replace(s, @"\[([^\]]+)\]\([^)]*\)", "$1");
+        return s.Replace("**", "").Replace("__", "").Replace("`", "");
+    }
+
+    class Para { public char Kind; public int Level; public string Marker; public string Text; }
+
+    static List<Para> Parse(string md) {
+        var paras = new List<Para>();
+        Para cur = null;
+        foreach (string raw in md.Replace("\r", "").Split('\n')) {
+            string l = raw.TrimEnd();
+            string t = l.TrimStart();
+            int ind = l.Length - t.Length;
+            if (t.Length == 0) { cur = null; continue; }
+            Match m;
+            if ((m = HeadRx.Match(t)).Success) {
+                paras.Add(new Para { Kind = 'h', Level = m.Groups[1].Length, Text = m.Groups[2].Value.TrimEnd('#', ' ') });
+                cur = null; continue;
+            }
+            if (RuleRx.IsMatch(t)) { paras.Add(new Para { Kind = 'r' }); cur = null; continue; }
+            if ((m = BulletRx.Match(t)).Success) {
+                string marker = m.Groups[1].Success ? (m.Groups[1].Value == " " ? "\u2610" : "\u2611") : "\u2022";
+                cur = new Para { Kind = 'l', Level = Math.Min(3, ind / 2), Marker = marker, Text = m.Groups[2].Value };
+                paras.Add(cur); continue;
+            }
+            if ((m = NumRx.Match(t)).Success) {
+                cur = new Para { Kind = 'l', Level = Math.Min(3, ind / 2), Marker = m.Groups[1].Value + ".", Text = m.Groups[2].Value };
+                paras.Add(cur); continue;
+            }
+            if (t.StartsWith(">")) {
+                string q = t.TrimStart('>').Trim();
+                if (cur != null && cur.Kind == 'q') cur.Text += " " + q;
+                else { cur = new Para { Kind = 'q', Text = q }; paras.Add(cur); }
+                continue;
+            }
+            if (cur != null && (cur.Kind == 'p' || cur.Kind == 'l')) { cur.Text += " " + t; continue; }   // a wrapped line
+            cur = new Para { Kind = 'p', Text = t };
+            paras.Add(cur);
+        }
+        return paras;
+    }
+
+    public static string TextRtf(string md, List<KeyValuePair<string, string>> links) {
+        var paras = Parse(md ?? "");
+        var r = new StringBuilder(Header());
+        int fs = BodyFs;
+        for (int i = 0; i < paras.Count; i++) {
+            Para p = paras[i];
+            bool last = i == paras.Count - 1;
+            // the gap goes above a paragraph (\\sb), not below: an inline-code highlight would fill a gap below the line
+            Para prev = i == 0 ? null : paras[i - 1];
+            int sb = prev == null ? 0 : (prev.Kind == 'l' && p.Kind == 'l') ? 80 : p.Kind == 'h' ? 280 : prev.Kind == 'h' ? 100 : 220;
+            r.Append("\\pard\\sl").Append(LineSpacing).Append("\\slmult1\\sa0\\sb").Append(sb).Append(' ');
+            switch (p.Kind) {
+                case 'h': {
+                    int size = p.Level == 1 ? fs + 9 : p.Level == 2 ? fs + 5 : fs + 1;
+                    r.Append("\\f2\\fs").Append(size).Append("\\cf6 ");
+                    Inline(r, p.Text, links, size);
+                    r.Append("\\f0 ");
+                    break;
+                }
+                case 'l': {
+                    int li = 380 + p.Level * 360;
+                    int fi = p.Marker.Length > 2 ? 340 : 260;
+                    r.Append("\\li").Append(li).Append("\\fi-").Append(fi).Append("\\tx").Append(li).Append("\\f0\\fs").Append(fs).Append("\\cf2 ");
+                    Esc(r, p.Marker);
+                    r.Append("\\cf1\\tab ");
+                    Inline(r, p.Text, links, fs);
+                    break;
+                }
+                case 'q':
+                    r.Append("\\li320\\f0\\fs").Append(fs).Append("\\cf2\\i ");
+                    Inline(r, p.Text, links, fs);
+                    r.Append("\\i0 ");
+                    break;
+                case 'r':
+                    r.Append("\\fs6 ");
+                    break;
+                default:
+                    r.Append("\\f0\\fs").Append(fs).Append("\\cf1 ");
+                    Inline(r, p.Text, links, fs);
+                    break;
+            }
+            if (!last) r.Append("\\par\r\n");
+        }
+        r.Append('}');
+        return r.ToString();
+    }
+
+    static void Inline(StringBuilder r, string s, List<KeyValuePair<string, string>> links, int fs) {
+        bool bold = false, ital = false, strike = false;
+        int i = 0, n = s.Length;
+        while (i < n) {
+            char c = s[i];
+            if (c == '\\' && i + 1 < n && "\\`*_{}[]()#+-.!|~<>".IndexOf(s[i + 1]) >= 0) { Esc(r, s[i + 1].ToString()); i += 2; continue; }
+            if (c == '`') {
+                int k = 1;
+                while (i + k < n && s[i + k] == '`') k++;
+                int end = s.IndexOf(new string('`', k), i + k, StringComparison.Ordinal);
+                if (end > 0) {
+                    string code = s.Substring(i + k, end - i - k);
+                    if (k > 1) code = code.Trim();
+                    r.Append("{\\f1\\fs").Append(fs - 2).Append("\\highlight4\\cf3 ");
+                    Esc(r, code);
+                    r.Append('}');
+                    i = end + k; continue;
+                }
+            }
+            if ((c == '*' || c == '_') && i + 1 < n && s[i + 1] == c) {
+                string mark = new string(c, 2);
+                if (bold || (i + 2 < n && s[i + 2] != ' ' && s.IndexOf(mark, i + 2, StringComparison.Ordinal) > 0)) {
+                    bold = !bold;
+                    r.Append(bold ? "\\b " : "\\b0 ");
+                    i += 2; continue;
+                }
+            }
+            if (c == '*' || c == '_') {
+                bool prevWord = i > 0 && char.IsLetterOrDigit(s[i - 1]);
+                bool nextWord = i + 1 < n && char.IsLetterOrDigit(s[i + 1]);
+                if (ital) {
+                    if (i > 0 && s[i - 1] != ' ' && (c == '*' || !nextWord)) { ital = false; r.Append("\\i0 "); i++; continue; }
+                } else if (i + 1 < n && s[i + 1] != ' ' && (c == '*' || !prevWord) && s.IndexOf(c, i + 1) > 0) {
+                    ital = true; r.Append("\\i "); i++; continue;
+                }
+            }
+            if (c == '~' && i + 1 < n && s[i + 1] == '~') {
+                strike = !strike;
+                r.Append(strike ? "\\strike " : "\\strike0 ");
+                i += 2; continue;
+            }
+            if (c == '[') {
+                Match m = LinkRx.Match(s, i);
+                if (m.Success) {
+                    string text = StripMarks(m.Groups[1].Value);
+                    if (links != null) links.Add(new KeyValuePair<string, string>(text, m.Groups[2].Value));
+                    r.Append("{\\cf5\\ul ");
+                    Esc(r, text);
+                    r.Append('}');
+                    i += m.Length; continue;
+                }
+            }
+            Esc(r, c.ToString());
+            i++;
+        }
+        if (bold) r.Append("\\b0 ");
+        if (ital) r.Append("\\i0 ");
+        if (strike) r.Append("\\strike0 ");
+    }
+
+    public static string PlainRtf(string text, int color, int fs) {
+        var r = new StringBuilder(Header());
+        r.Append("\\pard\\sl").Append(LineSpacing).Append("\\slmult1\\f0\\fs").Append(fs).Append("\\cf").Append(color).Append(' ');
+        Esc(r, (text ?? "").Replace("\r\n", "\n").TrimEnd('\n'));
+        r.Append('}');
+        return r.ToString();
+    }
+
+    public static string CodeRtf(string code) {
+        var r = new StringBuilder(Header());
+        r.Append("\\pard\\sl280\\slmult1\\f1\\fs19\\cf3 ");
+        Esc(r, code);
+        r.Append('}');
+        return r.ToString();
+    }
+
+    public static string TableRtf(string table) {
+        var rows = new List<string[]>();
+        int cols = 0;
+        foreach (string raw in table.Split('\n')) {
+            string t = raw.Trim();
+            if (t.Length == 0 || TableRuleRx.IsMatch(t)) continue;
+            if (t.StartsWith("|")) t = t.Substring(1);
+            if (t.EndsWith("|")) t = t.Substring(0, t.Length - 1);
+            string[] cells = t.Split('|');
+            for (int k = 0; k < cells.Length; k++) cells[k] = StripMarks(cells[k].Trim());
+            rows.Add(cells);
+            cols = Math.Max(cols, cells.Length);
+        }
+        var widths = new int[cols];
+        foreach (var row in rows)
+            for (int k = 0; k < row.Length; k++) widths[k] = Math.Min(48, Math.Max(widths[k], row[k].Length));
+        var r = new StringBuilder(Header());
+        r.Append("\\pard\\sl280\\slmult1\\f1\\fs19\\cf1 ");
+        int total = 0;
+        foreach (int w in widths) total += w + 3;
+        for (int k = 0; k < rows.Count; k++) {
+            var line = new StringBuilder();
+            for (int c = 0; c < cols; c++) {
+                string cell = c < rows[k].Length ? rows[k][c] : "";
+                line.Append(cell.PadRight(widths[c]));
+                if (c < cols - 1) line.Append("   ");
+            }
+            if (k == 0) r.Append("\\b ");
+            Esc(r, line.ToString().TrimEnd());
+            if (k == 0) {
+                r.Append("\\b0\\line\\cf2 ");
+                Esc(r, new string('\u2500', Math.Max(3, total - 3)));
+                r.Append("\\cf1 ");
+            }
+            if (k < rows.Count - 1) r.Append("\\line ");
+        }
+        r.Append('}');
+        return r.ToString();
+    }
+}
+
+// ------------------------------------------------------------------ controls
+// Read-only rich text that sizes itself to its content and passes the mouse wheel to the chat's scroller.
+public class ChatText : RichTextBox {
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern bool HideCaret(IntPtr h);
+    class LinkRange { public int Start, Length; public string Url; }
+    readonly List<LinkRange> ranges = new List<LinkRange>();
+    static ContextMenuStrip menu;
+    public int ContentHeight;
+    public event EventHandler ContentHeightChanged;
+
+    public ChatText() {
+        BorderStyle = BorderStyle.None;
+        ReadOnly = true;
+        ScrollBars = RichTextBoxScrollBars.None;
+        WordWrap = true;
+        DetectUrls = true;
+        TabStop = false;
+        BackColor = ChatColors.Bg;
+        ForeColor = ChatColors.Text;
+        Height = 20;
+        ContentsResized += (s, e) => {
+            int h = e.NewRectangle.Height;
+            if (h == ContentHeight) return;
+            ContentHeight = h;
+            Height = h + 2;
+            if (ContentHeightChanged != null) ContentHeightChanged(this, EventArgs.Empty);
+        };
+        LinkClicked += (s, e) => OpenUrl(e.LinkText);
+        ContextMenuStrip = SharedMenu();
+    }
+
+    public void SetContent(string rtf, List<KeyValuePair<string, string>> links) {
+        Rtf = rtf;
+        ranges.Clear();
+        if (links != null && links.Count > 0) {
+            string txt = Text;
+            int from = 0;
+            foreach (var l in links) {
+                int at = txt.IndexOf(l.Key, from, StringComparison.Ordinal);
+                if (at < 0) continue;
+                ranges.Add(new LinkRange { Start = at, Length = l.Key.Length, Url = l.Value });
+                from = at + l.Key.Length;
+            }
+        }
+        RequestResize();
+    }
+
+    public void RequestResize() { if (IsHandleCreated) SendMessage(Handle, 0x0419, IntPtr.Zero, IntPtr.Zero); }   // EM_REQUESTRESIZE
+
+    public void Fit(int width) {
+        width = Math.Max(20, width);
+        if (Width != width) Width = width;
+        RequestResize();
+    }
+
+    protected override void OnHandleCreated(EventArgs e) {
+        base.OnHandleCreated(e);
+        RequestResize();
+    }
+
+    static void OpenUrl(string url) {
+        if (url == null) return;
+        if (url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) {
+            try { Process.Start(url); } catch (Exception) { }
+        }
+    }
+
+    string LinkAt(Point p) {
+        if (ranges.Count == 0) return null;
+        int i = GetCharIndexFromPosition(p);
+        Point cp = GetPositionFromCharIndex(i);
+        if (p.Y < cp.Y - 2 || p.Y > cp.Y + Font.Height * 2 || p.X < cp.X - 2 || p.X > cp.X + 24) return null;
+        foreach (var r in ranges) if (i >= r.Start && i < r.Start + r.Length) return r.Url;
+        return null;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e) {
+        base.OnMouseMove(e);
+        if (ranges.Count > 0) Cursor = LinkAt(e.Location) != null ? Cursors.Hand : Cursors.IBeam;
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e) {
+        base.OnMouseUp(e);
+        HideCaret(Handle);
+        if (e.Button == MouseButtons.Left && SelectionLength == 0) OpenUrl(LinkAt(e.Location));
+    }
+
+    protected override void OnSelectionChanged(EventArgs e) { base.OnSelectionChanged(e); if (IsHandleCreated) HideCaret(Handle); }
+
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x020A) {   // WM_MOUSEWHEEL: scroll the conversation, not this box
+            Control c = Parent;
+            while (c != null && !(c is ChatScroller)) c = c.Parent;
+            if (c != null) { SendMessage(c.Handle, m.Msg, m.WParam, m.LParam); return; }
+        }
+        base.WndProc(ref m);
+        if (m.Msg == 0x0007) HideCaret(Handle);   // WM_SETFOCUS
+    }
+
+    static ContextMenuStrip SharedMenu() {
+        if (menu != null) return menu;
+        menu = new ContextMenuStrip();
+        menu.ShowImageMargin = false;
+        var copy = new ToolStripMenuItem("Copy");
+        copy.ShortcutKeyDisplayString = "Ctrl+C";
+        copy.ForeColor = ChatColors.Text;
+        copy.Click += (s, e) => { var t = menu.SourceControl as ChatText; if (t != null) t.Copy(); };
+        var all = new ToolStripMenuItem("Select all");
+        all.ForeColor = ChatColors.Text;
+        all.Click += (s, e) => { var t = menu.SourceControl as ChatText; if (t != null) { t.Focus(); t.SelectAll(); } };
+        menu.Items.Add(copy);
+        menu.Items.Add(all);
+        menu.Opening += (s, e) => { var t = menu.SourceControl as ChatText; copy.Enabled = t != null && t.SelectionLength > 0; };
+        return menu;
+    }
+}
+
+public class ChatScroller : Panel {
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr h, string app, string id);
+    public event EventHandler UserScrolled;
+    public ChatScroller() { AutoScroll = true; DoubleBuffered = true; }
+    protected override void OnHandleCreated(EventArgs e) {
+        base.OnHandleCreated(e);
+        try { SetWindowTheme(Handle, "DarkMode_Explorer", null); } catch (Exception) { }
+    }
+    protected override void OnMouseWheel(MouseEventArgs e) {
+        base.OnMouseWheel(e);
+        if (UserScrolled != null) UserScrolled(this, EventArgs.Empty);
+    }
+    protected override void OnScroll(ScrollEventArgs se) {
+        base.OnScroll(se);
+        if (UserScrolled != null) UserScrolled(this, EventArgs.Empty);
+    }
+    protected override Point ScrollToControl(Control activeControl) { return DisplayRectangle.Location; }   // don't jump when a message is clicked
+}
+
+public abstract class ChatBlock : Panel {
+    public event EventHandler HeightChanged;
+    public int TopGap = 18;
+    protected ChatBlock() {
+        BackColor = ChatColors.Bg;
+        SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+    }
+    protected void Changed() { if (HeightChanged != null) HeightChanged(this, EventArgs.Empty); }
+    // Lays the block out for this width and returns its height.
+    public abstract int Arrange(int width);
+    protected ChatText NewText(Color bg) {
+        var t = new ChatText();
+        t.BackColor = bg;
+        t.ContentHeightChanged += (s, e) => Changed();
+        Controls.Add(t);
+        return t;
+    }
+}
+
+public class MdTextBlock : ChatBlock {
+    readonly ChatText text;
+    string src;
+    public MdTextBlock() { text = NewText(ChatColors.Bg); }
+    public void SetText(string md) {
+        if (md == src) return;
+        src = md;
+        var links = new List<KeyValuePair<string, string>>();
+        text.SetContent(Md.TextRtf(md, links), links);
+    }
+    public override int Arrange(int width) {
+        text.Location = Point.Empty;
+        text.Fit(width);
+        return text.Height;
+    }
+}
+
+// Fenced code (or a table): a dark rounded box with the language and a Copy button above the code.
+public class CodeBlock : ChatBlock {
+    readonly ChatText text;
+    string code = "", lang = "";
+    bool hotCopy, copied;
+    Rectangle copyRect;
+    public CodeBlock() {
+        text = NewText(ChatColors.CodeBg);
+        TopGap = 14;
+    }
+    public void SetCode(string code, string lang, bool table) {
+        if (code == this.code && lang == this.lang) return;
+        this.code = code ?? ""; this.lang = table ? "table" : (lang ?? "");
+        text.SetContent(table ? Md.TableRtf(code) : Md.CodeRtf(code), null);
+        Invalidate();
+    }
+    public override int Arrange(int width) {
+        text.Location = new Point(16, 34);
+        text.Fit(width - 32);
+        return 34 + text.Height + 12;
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        g.Clear(ChatColors.Bg);
+        ChatDraw.Box(g, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 10, ChatColors.CodeBg, ChatColors.BoxBorder);
+        TextRenderer.DrawText(g, lang.Length > 0 ? lang : "code", ChatFonts.Small, new Point(14, 9), ChatColors.Faint, TextFormatFlags.NoPrefix);
+        string label = copied ? "Copied" : "Copy";
+        Size sz = TextRenderer.MeasureText(label, ChatFonts.Small);
+        copyRect = new Rectangle(Width - sz.Width - 22, 5, sz.Width + 12, 22);
+        if (hotCopy) ChatDraw.Box(g, copyRect, 5, ChatColors.Hover, Color.Empty);
+        TextRenderer.DrawText(g, label, ChatFonts.Small, copyRect, hotCopy ? ChatColors.Text : ChatColors.Faint,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+    }
+    protected override void OnMouseMove(MouseEventArgs e) {
+        base.OnMouseMove(e);
+        bool h = copyRect.Contains(e.Location);
+        if (h != hotCopy) { hotCopy = h; Cursor = h ? Cursors.Hand : Cursors.Default; Invalidate(); }
+    }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hotCopy = false; copied = false; Invalidate(); }
+    protected override void OnMouseUp(MouseEventArgs e) {
+        base.OnMouseUp(e);
+        if (e.Button == MouseButtons.Left && copyRect.Contains(e.Location)) {
+            try { Clipboard.SetText(code.Length > 0 ? code : " "); copied = true; } catch (Exception) { }
+            Invalidate();
+        }
+    }
+}
+
+// One assistant text block, split into prose and code parts. Updated in place while it streams in.
+public class AssistantBlock : ChatBlock {
+    readonly List<ChatBlock> parts = new List<ChatBlock>();
+    string src;
+    public void SetMarkdown(string md) {
+        if (md == src) return;
+        src = md;
+        var segs = Md.Split(md);
+        SuspendLayout();
+        for (int i = 0; i < segs.Count; i++) {
+            MdSegment s = segs[i];
+            bool wantText = s.Kind == SegKind.Text;
+            if (i < parts.Count && (parts[i] is MdTextBlock) != wantText) {
+                while (parts.Count > i) { var x = parts[parts.Count - 1]; parts.RemoveAt(parts.Count - 1); x.Dispose(); }
+            }
+            if (i >= parts.Count) {
+                ChatBlock b = wantText ? (ChatBlock)new MdTextBlock() : new CodeBlock();
+                b.HeightChanged += (o, e) => Changed();
+                parts.Add(b);
+                Controls.Add(b);
+            }
+            if (wantText) ((MdTextBlock)parts[i]).SetText(s.Text);
+            else ((CodeBlock)parts[i]).SetCode(s.Text, s.Lang, s.Kind == SegKind.Table);
+        }
+        while (parts.Count > segs.Count) { var x = parts[parts.Count - 1]; parts.RemoveAt(parts.Count - 1); x.Dispose(); }
+        ResumeLayout(false);
+        Changed();
+    }
+    public override int Arrange(int width) {
+        int y = 0;
+        for (int i = 0; i < parts.Count; i++) {
+            if (i > 0) y += parts[i].TopGap - 4;
+            int h = parts[i].Arrange(width);
+            parts[i].SetBounds(0, y, width, h);
+            y += h;
+        }
+        return y;
+    }
+}
+
+// The user's message: a rounded bubble on the right.
+public class UserBlock : ChatBlock {
+    readonly ChatText text;
+    readonly string raw;
+    Rectangle bubble;
+    public UserBlock(string message) {
+        raw = (message ?? "").Replace("\r\n", "\n").TrimEnd('\n');
+        text = NewText(ChatColors.Bubble);
+        text.SetContent(Md.PlainRtf(raw, 6, Md.BodyFs), null);
+        TopGap = 26;
+    }
+    public override int Arrange(int width) {
+        int max = Math.Max(60, (int)(width * 0.82) - 36);
+        Size need = TextRenderer.MeasureText(raw.Length == 0 ? " " : raw, ChatFonts.Body, new Size(max, int.MaxValue),
+            TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.TextBoxControl);
+        int tw = Math.Min(max, need.Width + 8);
+        int bw = tw + 36;
+        text.Location = new Point(width - bw + 18, 11);
+        text.Fit(tw);
+        bubble = new Rectangle(width - bw, 0, bw, text.Height + 22);
+        Invalidate();
+        return bubble.Height + 1;
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        e.Graphics.Clear(ChatColors.Bg);
+        ChatDraw.Box(e.Graphics, bubble, 16, ChatColors.Bubble, Color.Empty);
+    }
+}
+
+public class ToolEntry {
+    public string Id, Name, Result;
+    public Dictionary<string, object> Input;
+    public bool Done, Error;
+}
+
+public static class ToolText {
+    public static string Pretty(string name) {
+        if (name != null && name.StartsWith("mcp__")) {
+            string[] p = name.Split(new[] { "__" }, StringSplitOptions.None);
+            if (p.Length >= 3) return p[1].Replace('_', ' ') + ": " + p[2];
+        }
+        return name ?? "tool";
+    }
+
+    static string Lines(string s, int max, int width) {
+        if (string.IsNullOrEmpty(s)) return "";
+        string[] l = s.Replace("\r\n", "\n").TrimEnd('\n').Split('\n');
+        var sb = new StringBuilder();
+        for (int i = 0; i < l.Length && i < max; i++) {
+            if (i > 0) sb.Append('\n');
+            sb.Append(l[i].Length > width ? l[i].Substring(0, width) + "\u2026" : l[i]);
+        }
+        if (l.Length > max) sb.Append("\n\u2026 ").Append(l.Length - max).Append(" more lines");
+        return sb.ToString();
+    }
+
+    // What a tool call is about: the command, the file, the pattern...
+    public static string Detail(string name, Dictionary<string, object> input, int maxLines) {
+        if (input == null) return "";
+        string s;
+        switch (name) {
+            case "Bash": case "PowerShell":
+                return Lines(J.S(input, "command"), maxLines, 400);
+            case "Read": case "Write": case "Edit": case "MultiEdit": case "NotebookEdit": {
+                string path = J.S(input, "file_path") ?? J.S(input, "notebook_path") ?? "";
+                if (maxLines <= 3) return path;
+                string body = J.S(input, "content") ?? J.S(input, "new_string");
+                return body == null ? path : path + "\n\n" + Lines(body, maxLines, 300);
+            }
+            case "Glob": case "Grep":
+                s = J.S(input, "pattern") ?? "";
+                if (J.S(input, "path") != null) s += "   in " + J.S(input, "path");
+                return s;
+            case "WebFetch": return J.S(input, "url") ?? "";
+            case "WebSearch": return J.S(input, "query") ?? "";
+            case "Task": case "Agent": return J.S(input, "description") ?? J.S(input, "prompt") ?? "";
+            case "Skill": return J.S(input, "skill") ?? "";
+            case "ExitPlanMode": return Lines(J.S(input, "plan"), maxLines, 300);
+        }
+        s = J.Write(input);
+        return s.Length > 300 ? s.Substring(0, 300) + "\u2026" : s;
+    }
+
+    public static string ResultText(object content) {
+        if (content is string) return (string)content;
+        var list = content as List<object>;
+        if (list == null) return "";
+        var sb = new StringBuilder();
+        foreach (object o in list) {
+            string t = J.S(o, "type");
+            if (t == "text") sb.Append(J.S(o, "text")).Append('\n');
+            else if (t == "image") sb.Append("[image]\n");
+        }
+        return sb.ToString();
+    }
+
+    public static string[] Phrases(string name) {
+        switch (name) {
+            case "Bash": case "PowerShell": return new[] { "ran a command", "ran {0} commands" };
+            case "Read": return new[] { "read a file", "read {0} files" };
+            case "Edit": case "MultiEdit": case "NotebookEdit": return new[] { "edited a file", "edited {0} files" };
+            case "Write": return new[] { "wrote a file", "wrote {0} files" };
+            case "Glob": case "Grep": return new[] { "searched the code", "searched the code {0} times" };
+            case "WebFetch": return new[] { "opened a page", "opened {0} pages" };
+            case "WebSearch": return new[] { "searched the web", "searched the web {0} times" };
+            case "Task": case "Agent": return new[] { "ran an agent", "ran {0} agents" };
+            case "TodoWrite": case "TaskCreate": case "TaskUpdate": case "TaskList": return new[] { "updated the to-do list", "updated the to-do list" };
+            case "Skill": return new[] { "used a skill", "used {0} skills" };
+            case "ToolSearch": return new[] { "loaded tools", "loaded tools" };
+            case "AskUserQuestion": return new[] { "asked a question", "asked {0} questions" };
+            case "ExitPlanMode": return new[] { "presented a plan", "presented a plan" };
+        }
+        string p = Pretty(name);
+        return new[] { "used " + p, "used " + p + " {0} times" };
+    }
+
+    public static string Summary(List<ToolEntry> entries) {
+        var order = new List<string>();
+        var counts = new Dictionary<string, int>();
+        var forms = new Dictionary<string, string[]>();
+        int failed = 0;
+        bool running = false;
+        foreach (var e in entries) {
+            string[] ph = Phrases(e.Name);
+            if (!counts.ContainsKey(ph[0])) { order.Add(ph[0]); counts[ph[0]] = 0; forms[ph[0]] = ph; }
+            counts[ph[0]]++;
+            if (e.Error) failed++;
+            if (!e.Done) running = true;
+        }
+        var parts = new List<string>();
+        foreach (string k in order) parts.Add(counts[k] == 1 ? k : string.Format(forms[k][1], counts[k]));
+        string s = string.Join(", ", parts.ToArray());
+        if (s.Length > 0) s = char.ToUpper(s[0]) + s.Substring(1);
+        if (failed > 0) s += ", " + failed + " failed";
+        if (running) s += "\u2026";
+        return s;
+    }
+}
+
+// "Ran a command, read 2 files >" - click to see each call and the start of its output.
+public class ToolGroupBlock : ChatBlock {
+    public readonly List<ToolEntry> Entries = new List<ToolEntry>();
+    bool open, hot;
+    ChatText details;
+    const int LineH = 26;
+
+    public ToolGroupBlock() { Cursor = Cursors.Hand; TopGap = 14; }
+
+    public void Add(ToolEntry e) { Entries.Add(e); Refresh2(); }
+
+    public void Refresh2() {
+        Invalidate();
+        if (open) FillDetails();
+        Changed();
+    }
+
+    void FillDetails() {
+        var r = new StringBuilder(Md.Header());
+        for (int i = 0; i < Entries.Count; i++) {
+            var e = Entries[i];
+            r.Append("\\pard\\sl260\\slmult1\\sa").Append(i == Entries.Count - 1 ? 0 : 160).Append("\\f0\\fs18\\cf1 ");
+            Md.Esc(r, ToolText.Pretty(e.Name));
+            string d = ToolText.Detail(e.Name, e.Input, 3);
+            if (d.Length > 0) {
+                r.Append("\\line\\f1\\fs17\\cf3 ");
+                Md.Esc(r, d);
+            }
+            string res = (e.Result ?? "").Trim();
+            if (res.Length > 0) {
+                r.Append("\\line\\f1\\fs17\\cf").Append(e.Error ? 7 : 2).Append(' ');
+                string[] l = res.Replace("\r\n", "\n").Split('\n');
+                var sb = new StringBuilder();
+                for (int k = 0; k < l.Length && k < 6; k++) {
+                    if (k > 0) sb.Append('\n');
+                    sb.Append(l[k].Length > 160 ? l[k].Substring(0, 160) + "\u2026" : l[k]);
+                }
+                if (l.Length > 6) sb.Append("\n\u2026");
+                Md.Esc(r, sb.ToString());
+            }
+            if (i < Entries.Count - 1) r.Append("\\par\r\n");
+        }
+        r.Append('}');
+        details.SetContent(r.ToString(), null);
+    }
+
+    public override int Arrange(int width) {
+        if (!open || details == null) return LineH;
+        details.Location = new Point(18, LineH + 4);
+        details.Fit(width - 18);
+        return LineH + 4 + details.Height + 6;
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        g.Clear(ChatColors.Bg);
+        string s = ToolText.Summary(Entries);
+        Color c = hot ? ChatColors.Text : ChatColors.Muted;
+        Size sz = TextRenderer.MeasureText(g, s, ChatFonts.Body, new Size(Width - 20, LineH), TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+        TextRenderer.DrawText(g, s, ChatFonts.Body, new Rectangle(0, 0, Width - 20, LineH), c,
+            TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        ChatDraw.Chevron(g, Math.Min(Width - 14, sz.Width + 4), LineH / 2f, open, c);
+        if (open) using (var p = new Pen(ChatColors.BoxBorder, 1.5f)) g.DrawLine(p, 5, LineH + 4, 5, Height - 6);
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e) {
+        base.OnMouseMove(e);
+        bool h = e.Y < LineH;
+        if (h != hot) { hot = h; Cursor = h ? Cursors.Hand : Cursors.Default; Invalidate(); }
+    }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hot = false; Invalidate(); }
+    protected override void OnMouseUp(MouseEventArgs e) {
+        base.OnMouseUp(e);
+        if (e.Button != MouseButtons.Left || e.Y >= LineH) return;
+        open = !open;
+        if (open && details == null) details = NewText(ChatColors.Bg);
+        if (details != null) details.Visible = open;
+        if (open) FillDetails();
+        Invalidate();
+        Changed();
+    }
+}
+
+public class ChatButton : Control {
+    bool hot;
+    public bool Primary;
+    public ChatButton(string text, bool primary) {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                 ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
+        SetStyle(ControlStyles.Selectable, false);
+        BackColor = Color.Transparent;
+        Font = ChatFonts.Body;
+        Text = text;
+        Primary = primary;
+        Cursor = Cursors.Hand;
+        Size = new Size(TextRenderer.MeasureText(text, Font).Width + 30, 32);
+    }
+    protected override void OnMouseEnter(EventArgs e) { hot = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { hot = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnPaint(PaintEventArgs e) {
+        var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+        if (Primary) ChatDraw.Box(e.Graphics, r, 8, hot ? ChatColors.AccentHot : ChatColors.Accent, Color.Empty);
+        else ChatDraw.Box(e.Graphics, r, 8, hot ? ChatColors.Hover : Color.Empty, ChatColors.BoxBorderLit);
+        TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, Primary ? Color.White : ChatColors.Text,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+    }
+}
+
+public class PermissionEventArgs : EventArgs {
+    public readonly string Choice;   // allow, always, deny
+    public PermissionEventArgs(string choice) { Choice = choice; }
+}
+
+// "Allow Claude to run this command?" with Allow / Always allow / Deny. Shrinks to one line once answered.
+public class PermissionBlock : ChatBlock {
+    public readonly string RequestId, Tool;
+    public readonly Dictionary<string, object> Input;
+    public readonly List<object> Suggestions;
+    public event EventHandler<PermissionEventArgs> Decided;
+    readonly string title, action;
+    readonly ChatText detail;
+    readonly List<ChatButton> buttons = new List<ChatButton>();
+    string outcome;
+    const int Pad = 16;
+
+    public PermissionBlock(string requestId, string tool, string display, Dictionary<string, object> input, List<object> suggestions, string description) {
+        RequestId = requestId; Tool = tool ?? "tool"; Input = input; Suggestions = suggestions;
+        TopGap = 16;
+        switch (Tool) {
+            case "Bash": case "PowerShell": action = "run a command"; break;
+            case "Write": action = "create " + FileName(); break;
+            case "Edit": case "MultiEdit": case "NotebookEdit": action = "edit " + FileName(); break;
+            case "WebFetch": action = "open a page"; break;
+            default: action = "use " + ToolText.Pretty(display ?? Tool); break;
+        }
+        title = Tool == "ExitPlanMode" ? "Claude's plan is ready. Start on it?" :
+                "Allow Claude to " + (action == "run a command" ? "run this command" : action == "open a page" ? "open this page" : action) + "?";
+        detail = NewText(ChatColors.Box);
+        string d = ToolText.Detail(Tool, input, 14);
+        if (d.Length == 0) d = description ?? "";
+        detail.SetContent(Md.CodeRtf(d), null);
+        AddButton(Tool == "ExitPlanMode" ? "Start" : "Allow", "allow", true);
+        if (suggestions != null && suggestions.Count > 0) AddButton(AlwaysLabel(), "always", false);
+        AddButton(Tool == "ExitPlanMode" ? "Keep planning" : "Deny", "deny", false);
+    }
+
+    string FileName() {
+        string p = J.S(Input, "file_path") ?? J.S(Input, "notebook_path");
+        return string.IsNullOrEmpty(p) ? "a file" : Path.GetFileName(p);
+    }
+
+    string AlwaysLabel() {
+        foreach (object s in Suggestions)
+            if (J.S(s, "type") == "setMode" && J.S(s, "mode") == "acceptEdits") return "Allow all edits";
+        return "Always allow";
+    }
+
+    void AddButton(string text, string choice, bool primary) {
+        var b = new ChatButton(text, primary);
+        b.Click += (s, e) => Decide(choice);
+        buttons.Add(b);
+        Controls.Add(b);
+    }
+
+    public void Decide(string choice) {
+        if (outcome != null) return;
+        outcome = (choice == "deny" ? "You didn't let Claude " : "You let Claude ") + action;
+        if (Tool == "ExitPlanMode") outcome = choice == "deny" ? "Kept planning" : "Started on the plan";
+        Close();
+        if (Decided != null) Decided(this, new PermissionEventArgs(choice));
+    }
+
+    public void Cancel() {
+        if (outcome != null) return;
+        outcome = "No longer needed: " + action;
+        Close();
+    }
+
+    void Close() {
+        foreach (var b in buttons) b.Dispose();
+        buttons.Clear();
+        detail.Visible = false;
+        Cursor = Cursors.Default;
+        Invalidate();
+        Changed();
+    }
+
+    public bool Pending { get { return outcome == null; } }
+
+    public override int Arrange(int width) {
+        if (outcome != null) return 24;
+        int y = Pad + 30;
+        detail.Location = new Point(Pad, y);
+        detail.Fit(width - 2 * Pad);
+        y += detail.Height + 14;
+        int x = Pad;
+        foreach (var b in buttons) { b.Location = new Point(x, y); x += b.Width + 8; }
+        return y + 32 + Pad;
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        g.Clear(ChatColors.Bg);
+        if (outcome != null) {
+            TextRenderer.DrawText(g, outcome, ChatFonts.Body, new Rectangle(0, 0, Width, Height), ChatColors.Muted,
+                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            return;
+        }
+        ChatDraw.Box(g, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 12, ChatColors.Box, ChatColors.BoxBorderLit);
+        TextRenderer.DrawText(g, title, ChatFonts.Bold, new Rectangle(Pad, Pad, Width - 2 * Pad, 24), ChatColors.Bright,
+            TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+    }
+}
+
+// A boxed message from the launcher itself, e.g. "Claude stopped".
+public class NoticeBlock : ChatBlock {
+    readonly string title;
+    readonly bool error;
+    readonly ChatText body;
+    const int Pad = 14;
+    public NoticeBlock(string title, string text, bool error) {
+        this.title = title; this.error = error;
+        body = NewText(ChatColors.Bg);
+        body.SetContent(Md.PlainRtf(text ?? "", 2, 19), null);
+        body.Visible = !string.IsNullOrEmpty(text);
+    }
+    public override int Arrange(int width) {
+        if (!body.Visible) return Pad * 2 + 20;
+        body.Location = new Point(Pad, Pad + 26);
+        body.Fit(width - 2 * Pad);
+        return Pad + 26 + body.Height + Pad;
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        g.Clear(ChatColors.Bg);
+        ChatDraw.Box(g, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 12, Color.Empty, error ? Color.FromArgb(110, ChatColors.Danger) : ChatColors.BoxBorder);
+        TextRenderer.DrawText(g, title, ChatFonts.Bold, new Rectangle(Pad, Pad, Width - 2 * Pad, 22), ChatColors.Bright,
+            TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+    }
+}
+
+// A single muted line, e.g. "Interrupted".
+public class LineBlock : ChatBlock {
+    readonly string text;
+    public LineBlock(string text) { this.text = text; TopGap = 14; }
+    public override int Arrange(int width) { return 22; }
+    protected override void OnPaint(PaintEventArgs e) {
+        e.Graphics.Clear(ChatColors.Bg);
+        TextRenderer.DrawText(e.Graphics, text, ChatFonts.Small, ClientRectangle, ChatColors.Faint,
+            TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+    }
+}
+
+// The spinner while Claude works.
+public class BusyBlock : ChatBlock {
+    static readonly string[] Frames = { "\u00B7", "\u2722", "\u2733", "\u2736", "\u273B", "\u273D", "\u273B", "\u2736", "\u2733", "\u2722" };
+    readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+    int frame;
+    DateTime since;
+    public string Label = "Thinking";
+    static readonly Font Spark = new Font("Segoe UI Symbol", 12f);
+    public BusyBlock() {
+        TopGap = 14;
+        timer.Interval = 120;
+        timer.Tick += (s, e) => { frame++; Invalidate(); };
+    }
+    public void Begin() { since = DateTime.Now; frame = 0; timer.Start(); }
+    public void End() { timer.Stop(); }
+    public override int Arrange(int width) { return 26; }
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        g.Clear(ChatColors.Bg);
+        TextRenderer.DrawText(g, Frames[frame % Frames.Length], Spark, new Rectangle(0, 0, 22, Height), ChatColors.Accent,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        int secs = (int)(DateTime.Now - since).TotalSeconds;
+        string dots = new string('.', (frame / 4) % 4);
+        TextRenderer.DrawText(g, Label + dots.PadRight(3) + "  " + secs + "s", ChatFonts.Body, new Rectangle(28, 0, Width - 28, Height), ChatColors.Muted,
+            TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+    }
+    protected override void Dispose(bool disposing) { if (disposing) timer.Dispose(); base.Dispose(disposing); }
+}
+
+public class ComposerBox : Panel {
+    public bool Lit;
+    public ComposerBox() {
+        SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+        BackColor = ChatColors.Bg;
+        Cursor = Cursors.IBeam;
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        e.Graphics.Clear(ChatColors.Bg);
+        ChatDraw.Box(e.Graphics, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 16, ChatColors.Box, Lit ? ChatColors.BoxBorderLit : ChatColors.BoxBorder);
+    }
+}
+
+public class SendButton : Control {
+    public bool Active, Stop;
+    bool hot;
+    public SendButton() {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.Selectable, false);
+        BackColor = ChatColors.Box;
+        Cursor = Cursors.Hand;
+        Size = new Size(32, 32);
+    }
+    protected override void OnMouseEnter(EventArgs e) { hot = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { hot = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        g.Clear(BackColor);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        Color fill = Stop ? (hot ? Color.White : ChatColors.Text) : Active ? (hot ? ChatColors.AccentHot : ChatColors.Accent) : Color.FromArgb(66, 66, 64);
+        using (var b = new SolidBrush(fill)) g.FillEllipse(b, 0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+        float cx = Width / 2f, cy = Height / 2f;
+        if (Stop) {
+            using (var b = new SolidBrush(ChatColors.Bg)) g.FillRectangle(b, cx - 5, cy - 5, 10, 10);
+            return;
+        }
+        using (var p = new Pen(Active ? Color.White : Color.FromArgb(140, 140, 136), 2f)) {
+            p.StartCap = LineCap.Round; p.EndCap = LineCap.Round; p.LineJoin = LineJoin.Round;
+            g.DrawLine(p, cx, cy + 6, cx, cy - 6);
+            g.DrawLines(p, new[] { new PointF(cx - 5, cy - 1), new PointF(cx, cy - 6), new PointF(cx + 5, cy - 1) });
+        }
+    }
+}
+
+// ------------------------------------------------------------------ the view
+public class ChatView : UserControl {
+    public event EventHandler BusyChanged;
+    public event EventHandler SessionChanged;
+
+    static readonly string BaseArgs = "-p --input-format stream-json --output-format stream-json --verbose " +
+                                      "--include-partial-messages --permission-prompt-tool stdio";
+    static readonly string[][] Modes = {
+        new[] { "default", "Ask before edits" }, new[] { "acceptEdits", "Edit automatically" },
+        new[] { "plan", "Plan mode" }, new[] { "auto", "Auto mode" }
+    };
+    static readonly string[] DefaultCommands = { "compact", "context", "init", "review", "security-review", "run" };
+    const int MaxBlocks = 500;
+
+    readonly ChatScroller scroller;
+    readonly Panel column, bottom;
+    readonly ComposerBox composer;
+    readonly TextBox input;
+    readonly Label hint, status, modelLabel, modeLabel;
+    readonly SendButton send;
+    readonly ListBox slash;
+    readonly System.Windows.Forms.Timer liveTimer;
+    readonly List<ChatBlock> blocks = new List<ChatBlock>();
+    readonly Dictionary<string, KeyValuePair<ToolGroupBlock, ToolEntry>> tools = new Dictionary<string, KeyValuePair<ToolGroupBlock, ToolEntry>>();
+    readonly ClaudeProcess claude = new ClaudeProcess();
+    BusyBlock busyBlock;
+    AssistantBlock live;
+    StringBuilder liveText;
+    bool liveDirty;
+    ToolGroupBlock lastTools;
+    string dir, startArgs, mode = "default";
+    bool busy, stopping, interrupted, textThisTurn, followTail = true, reflowQueued, history;
+    int pending;
+    List<string> commands = new List<string>(DefaultCommands);
+
+    public string SessionId { get; private set; }
+    public string Model { get; private set; }
+    public bool Busy { get { return busy; } }
+    public bool Running { get { return claude.Running; } }
+
+    public ChatView() {
+        ClaudeProcess.Init();
+        BackColor = ChatColors.Bg;
+        DoubleBuffered = true;
+
+        scroller = new ChatScroller();
+        scroller.Dock = DockStyle.Fill;
+        scroller.BackColor = ChatColors.Bg;
+        column = new Panel();
+        column.BackColor = ChatColors.Bg;
+        scroller.Controls.Add(column);
+
+        bottom = new Panel();
+        bottom.Dock = DockStyle.Bottom;
+        bottom.Height = 100;
+        bottom.BackColor = ChatColors.Bg;
+
+        composer = new ComposerBox();
+        input = new TextBox();
+        input.Multiline = true; input.AcceptsReturn = true; input.WordWrap = true;
+        input.BorderStyle = BorderStyle.None; input.ScrollBars = ScrollBars.None;
+        input.BackColor = ChatColors.Box; input.ForeColor = ChatColors.Bright; input.Font = ChatFonts.Body;
+        hint = new Label();
+        hint.Text = "Type / for commands"; hint.AutoSize = true; hint.Font = ChatFonts.Body;
+        hint.ForeColor = ChatColors.Faint; hint.BackColor = ChatColors.Box; hint.Cursor = Cursors.IBeam;
+        hint.Click += (s, e) => input.Focus();
+        composer.Click += (s, e) => input.Focus();
+        send = new SendButton();
+        send.Click += (s, e) => SendOrStop();
+        composer.Controls.Add(hint);
+        composer.Controls.Add(input);
+        composer.Controls.Add(send);
+
+        status = NewFooterLabel(ChatColors.Faint);
+        status.AutoSize = false; status.AutoEllipsis = true;
+        modelLabel = NewFooterLabel(ChatColors.Muted);
+        modeLabel = NewFooterLabel(ChatColors.Muted);
+        modeLabel.Cursor = Cursors.Hand;
+        modeLabel.MouseEnter += (s, e) => modeLabel.ForeColor = ChatColors.Bright;
+        modeLabel.MouseLeave += (s, e) => modeLabel.ForeColor = ChatColors.Muted;
+        modeLabel.Click += (s, e) => ShowModeMenu();
+        bottom.Controls.Add(composer);
+        bottom.Controls.Add(status);
+        bottom.Controls.Add(modelLabel);
+        bottom.Controls.Add(modeLabel);
+
+        slash = new ListBox();
+        slash.DrawMode = DrawMode.OwnerDrawFixed; slash.ItemHeight = 28; slash.IntegralHeight = false;
+        slash.BorderStyle = BorderStyle.FixedSingle; slash.BackColor = ChatColors.Box; slash.ForeColor = ChatColors.Text;
+        slash.Font = ChatFonts.Body; slash.TabStop = false; slash.Visible = false;
+        slash.DrawItem += DrawSlashItem;
+        slash.MouseClick += (s, e) => { CompleteSlash(false); input.Focus(); };
+
+        Controls.Add(scroller);
+        Controls.Add(bottom);
+        Controls.Add(slash);
+        slash.BringToFront();
+
+        input.TextChanged += (s, e) => { UpdateComposer(); UpdateSlash(); };
+        input.KeyDown += InputKeyDown;
+        input.PreviewKeyDown += (s, e) => { if (e.KeyCode == Keys.Tab && slash.Visible) e.IsInputKey = true; };
+        input.GotFocus += (s, e) => { composer.Lit = true; composer.Invalidate(); };
+        input.LostFocus += (s, e) => { composer.Lit = false; composer.Invalidate(); slash.Visible = false; };
+        scroller.Resize += (s, e) => Reflow();
+        scroller.UserScrolled += (s, e) => followTail = AtEnd();
+        bottom.Resize += (s, e) => LayoutBottom();
+
+        liveTimer = new System.Windows.Forms.Timer();
+        liveTimer.Interval = 90;
+        liveTimer.Tick += (s, e) => FlushLive();
+
+        claude.Message += (s, e) => OnMessage(e.Data);
+        claude.Exited += (s, e) => OnExited();
+        UpdateFooter();
+        UpdateComposer();
+    }
+
+    Label NewFooterLabel(Color c) {
+        var l = new Label();
+        l.AutoSize = true; l.Font = ChatFonts.Small; l.ForeColor = c; l.BackColor = ChatColors.Bg;
+        l.TextAlign = ContentAlignment.MiddleLeft;
+        return l;
+    }
+
+    // ---- public API
+    public void Start(string workingDir, string extraArgs) {
+        dir = workingDir;
+        startArgs = extraArgs ?? "";
+        StartProcess(startArgs);
+    }
+
+    public void FocusInput() { if (input.CanFocus) input.Focus(); }
+
+    public void SendText(string text) {
+        text = (text ?? "").Trim();
+        if (text.Length == 0) return;
+        if (!EnsureRunning()) return;
+        AddBlock(new UserBlock(text));
+        lastTools = null;
+        followTail = true;
+        var msg = J.Obj("type", "user", "message", J.Obj("role", "user", "content",
+            new List<object> { J.Obj("type", "text", "text", text) }));
+        if (!claude.Send(J.Write(msg))) {
+            AddNotice("Couldn't reach Claude", "The message wasn't sent. Try again in a moment.", true);
+            return;
+        }
+        pending++;
+        SetBusy(true);
+    }
+
+    public void Interrupt() {
+        if (!busy || !claude.Running) return;
+        interrupted = true;
+        SendControl("interrupt", null);
+    }
+
+    // Asks claude to finish and exit; Running turns false once it has.
+    public void Shutdown() {
+        stopping = true;
+        if (busy) SendControl("interrupt", null);
+        claude.CloseInput();
+    }
+
+    // Shutdown, then waits up to ms for claude to exit before killing it.
+    public void StopAndWait(int ms) {
+        Shutdown();
+        if (!claude.WaitForExit(ms)) claude.Kill();
+    }
+
+    public void Kill() { stopping = true; claude.Kill(); }
+
+    public void ShowNotice(string title, string text) { AddNotice(title, text, true); }
+
+    // Shows an earlier conversation from its transcript (~/.claude/projects/<folder>/<session>.jsonl).
+    public void LoadHistory(string file) {
+        var items = new List<Dictionary<string, object>>();
+        try {
+            using (var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var rd = new StreamReader(fs, Encoding.UTF8)) {
+                string line;
+                while ((line = rd.ReadLine()) != null) {
+                    if (line.IndexOf("\"type\":\"user\"", StringComparison.Ordinal) < 0 &&
+                        line.IndexOf("\"type\":\"assistant\"", StringComparison.Ordinal) < 0 &&
+                        line.IndexOf("\"compact_boundary\"", StringComparison.Ordinal) < 0) continue;
+                    Dictionary<string, object> o;
+                    try { o = J.Parse(line) as Dictionary<string, object>; } catch (Exception) { continue; }
+                    if (o == null) continue;
+                    string t = J.S(o, "type");
+                    if (t != "user" && t != "assistant" && t != "system") continue;
+                    if (J.B(o, "isSidechain") || J.B(o, "isMeta")) continue;
+                    items.Add(o);
+                }
+            }
+        } catch (Exception) { return; }
+        int from = Math.Max(0, items.Count - 300);
+        history = true;
+        try {
+            if (from > 0) AddBlock(new LineBlock("Earlier messages aren't shown"));
+            for (int i = from; i < items.Count; i++) {
+                var o = items[i];
+                string t = J.S(o, "type");
+                if (t == "assistant") HandleAssistant(J.D(o, "message"));
+                else if (t == "user") {
+                    if (J.B(o, "isCompactSummary")) { AddBlock(new LineBlock("Earlier messages were summarized")); lastTools = null; continue; }
+                    HandleUser(J.D(o, "message"));
+                } else if (J.S(o, "subtype") == "compact_boundary") { AddBlock(new LineBlock("Conversation compacted")); lastTools = null; }
+            }
+        } finally { history = false; }
+        live = null; lastTools = null; textThisTurn = false;
+        foreach (var kv in tools.Values) kv.Value.Done = true;   // calls cut short in an earlier run
+        followTail = true;
+        UpdateFooter();
+        QueueReflow();
+    }
+
+    // ---- process
+    void StartProcess(string extra) {
+        stopping = false;
+        string args = BaseArgs + (mode != "default" ? " --permission-mode " + mode : "") + (string.IsNullOrEmpty(extra) ? "" : " " + extra);
+        try {
+            claude.Start(args, dir);
+            status.Text = "";
+        } catch (Exception ex) {
+            AddNotice("Couldn't start Claude", ex.Message, true);
+            status.Text = "Claude isn't running";
+        }
+        LayoutBottom();
+    }
+
+    bool EnsureRunning() {
+        if (claude.Running) return true;
+        if (dir == null) return false;
+        StartProcess(SessionId != null ? "--resume " + SessionId : startArgs);
+        return claude.Running;
+    }
+
+    void SendControl(string subtype, Dictionary<string, object> extra) {
+        var req = J.Obj("subtype", subtype);
+        if (extra != null) foreach (var kv in extra) req[kv.Key] = kv.Value;
+        claude.Send(J.Write(J.Obj("type", "control_request", "request_id", "req_" + Guid.NewGuid().ToString("N"), "request", req)));
+    }
+
+    void OnExited() {
+        bool expected = stopping;
+        pending = 0;
+        live = null;
+        SetBusy(false);
+        foreach (var b in blocks) { var p = b as PermissionBlock; if (p != null) p.Cancel(); }
+        if (expected) return;
+        string err = claude.ErrorText.Trim();
+        if (err.Length > 700) err = "\u2026" + err.Substring(err.Length - 700);
+        AddNotice("Claude stopped", (err.Length > 0 ? err + "\n\n" : "") + "Send a message to start it again.", true);
+        status.Text = "Claude isn't running";
+    }
+
+    // ---- messages from claude
+    void OnMessage(Dictionary<string, object> m) {
+        if (J.Get(m, "parent_tool_use_id") != null) return;   // a subagent's own steps
+        switch (J.S(m, "type")) {
+            case "system": HandleSystem(m); break;
+            case "stream_event": HandleStream(J.D(m, "event")); break;
+            case "assistant": HandleAssistant(J.D(m, "message")); break;
+            case "user": HandleUser(J.D(m, "message")); break;
+            case "result": HandleResult(m); break;
+            case "control_request": HandleControl(m); break;
+            case "control_cancel_request": {
+                string id = J.S(m, "request_id");
+                foreach (var b in blocks) { var p = b as PermissionBlock; if (p != null && p.RequestId == id) p.Cancel(); }
+                UpdateBusyLabel();
+                break;
+            }
+        }
+    }
+
+    void HandleSystem(Dictionary<string, object> m) {
+        string sub = J.S(m, "subtype");
+        if (sub == "init") {
+            SetSession(J.S(m, "session_id"));
+            Model = J.S(m, "model");
+            string pm = J.S(m, "permissionMode");
+            if (!string.IsNullOrEmpty(pm)) mode = pm;
+            var cmds = J.L(m, "slash_commands");
+            if (cmds != null) {
+                commands = new List<string>();
+                foreach (object c in cmds) if (c is string) commands.Add((string)c);
+            }
+            UpdateFooter();
+        } else if (sub == "compact_boundary") {
+            AddBlock(new LineBlock("Conversation compacted"));
+            lastTools = null;
+        }
+    }
+
+    void HandleStream(Dictionary<string, object> ev) {
+        if (ev == null) return;
+        string t = J.S(ev, "type");
+        if (t == "content_block_start") {
+            if (J.S(J.D(ev, "content_block"), "type") == "text") { live = null; liveText = null; }
+        } else if (t == "content_block_delta") {
+            var d = J.D(ev, "delta");
+            if (J.S(d, "type") != "text_delta") return;
+            string text = J.S(d, "text");
+            if (string.IsNullOrEmpty(text)) return;
+            if (live == null) {
+                live = new AssistantBlock();
+                AddBlock(live);
+                liveText = new StringBuilder();
+                lastTools = null;
+            }
+            liveText.Append(text);
+            liveDirty = true;
+            if (!liveTimer.Enabled) liveTimer.Start();
+        }
+    }
+
+    void FlushLive() {
+        if (live != null && liveDirty && liveText != null) { liveDirty = false; live.SetMarkdown(liveText.ToString()); }
+        else liveTimer.Stop();
+    }
+
+    void HandleAssistant(Dictionary<string, object> msg) {
+        var content = J.L(msg, "content");
+        if (content == null) return;
+        if (history) {   // until claude reports its model (with the first reply), show the one this conversation used
+            string model = J.S(msg, "model");
+            if (!string.IsNullOrEmpty(model) && !model.StartsWith("<")) Model = model;
+        }
+        foreach (object o in content) {
+            string t = J.S(o, "type");
+            if (t == "text") {
+                string text = J.S(o, "text") ?? "";
+                if (text.Trim().Length == 0) continue;
+                if (live != null) { live.SetMarkdown(text); live = null; liveText = null; liveDirty = false; }
+                else { var b = new AssistantBlock(); AddBlock(b); b.SetMarkdown(text); }
+                lastTools = null;
+                textThisTurn = true;
+            } else if (t == "tool_use") {
+                if (live != null) { FlushLive(); live = null; }
+                if (lastTools == null) { lastTools = new ToolGroupBlock(); AddBlock(lastTools); }
+                var e = new ToolEntry { Id = J.S(o, "id"), Name = J.S(o, "name") ?? "tool", Input = J.D(o, "input") };
+                lastTools.Add(e);
+                if (e.Id != null) tools[e.Id] = new KeyValuePair<ToolGroupBlock, ToolEntry>(lastTools, e);
+            }
+        }
+    }
+
+    void HandleUser(Dictionary<string, object> msg) {
+        object c = J.Get(msg, "content");
+        if (c is string) { if (history) AddUserText((string)c); return; }
+        var list = c as List<object>;
+        if (list == null) return;
+        foreach (object o in list) {
+            string t = J.S(o, "type");
+            if (t == "tool_result") {
+                string id = J.S(o, "tool_use_id");
+                KeyValuePair<ToolGroupBlock, ToolEntry> x;
+                if (id != null && tools.TryGetValue(id, out x)) {
+                    x.Value.Done = true;
+                    x.Value.Error = J.B(o, "is_error");
+                    x.Value.Result = ToolText.ResultText(J.Get(o, "content"));
+                    if (!x.Key.IsDisposed) x.Key.Refresh2();
+                }
+            } else if (t == "text" && history) AddUserText(J.S(o, "text"));
+        }
+    }
+
+    static readonly Regex CommandRx = new Regex(@"<command-name>(.*?)</command-name>", RegexOptions.Singleline);
+    static readonly Regex ArgsRx = new Regex(@"<command-args>(.*?)</command-args>", RegexOptions.Singleline);
+
+    void AddUserText(string text) {
+        if (string.IsNullOrEmpty(text)) return;
+        string t = text.TrimStart();
+        if (t.StartsWith("<command-name>") || t.StartsWith("<command-message>")) {
+            Match m = CommandRx.Match(t);
+            if (!m.Success) return;
+            string name = m.Groups[1].Value.Trim();
+            if (!name.StartsWith("/")) name = "/" + name;
+            Match a = ArgsRx.Match(t);
+            text = name + (a.Success && a.Groups[1].Value.Trim().Length > 0 ? " " + a.Groups[1].Value.Trim() : "");
+        } else if (t.StartsWith("<") || t.StartsWith("Caveat:") || t.StartsWith("[Request interrupted")) return;
+        AddBlock(new UserBlock(text));
+        lastTools = null;
+    }
+
+    void HandleResult(Dictionary<string, object> m) {
+        pending = Math.Max(0, pending - 1);
+        SetSession(J.S(m, "session_id"));
+        FlushLive();
+        string sub = J.S(m, "subtype") ?? "success";
+        string res = J.S(m, "result");
+        bool err = J.B(m, "is_error") || sub != "success";
+        if (interrupted) {
+            AddBlock(new LineBlock("Interrupted"));
+            interrupted = false;
+        } else if (err) {
+            var sb = new StringBuilder(res ?? "");
+            var errs = J.L(m, "errors");
+            if (errs != null) foreach (object e in errs) sb.Append('\n').Append(e as string ?? J.Write(e));
+            string body = sb.ToString().Trim();
+            AddNotice("Claude ran into a problem", body.Length > 0 ? body : sub, true);
+        } else if (!textThisTurn && !string.IsNullOrEmpty(res) && res.Trim().Length > 0) {
+            var b = new AssistantBlock();   // e.g. the output of a slash command
+            AddBlock(b);
+            b.SetMarkdown(res);
+        }
+        textThisTurn = false;
+        live = null;
+        lastTools = null;
+        if (pending == 0) SetBusy(false);
+    }
+
+    void HandleControl(Dictionary<string, object> m) {
+        string rid = J.S(m, "request_id");
+        var req = J.D(m, "request");
+        if (J.S(req, "subtype") == "can_use_tool") {
+            var p = new PermissionBlock(rid, J.S(req, "tool_name"), J.S(req, "display_name"), J.D(req, "input"),
+                                        J.L(req, "permission_suggestions"), J.S(req, "description"));
+            p.Decided += (s, e) => Respond(p, e.Choice);
+            AddBlock(p);
+            lastTools = null;
+            followTail = true;
+            UpdateBusyLabel();
+            return;
+        }
+        claude.Send(J.Write(J.Obj("type", "control_response", "response",
+            J.Obj("subtype", "error", "request_id", rid, "error", "Agent Tabs doesn't handle this request"))));
+    }
+
+    void Respond(PermissionBlock p, string choice) {
+        Dictionary<string, object> r;
+        if (choice == "deny") r = J.Obj("behavior", "deny", "message", "The user said no.");
+        else {
+            r = J.Obj("behavior", "allow", "updatedInput", (object)p.Input ?? new Dictionary<string, object>());
+            if (choice == "always" && p.Suggestions != null) {
+                r["updatedPermissions"] = p.Suggestions;
+                foreach (object s in p.Suggestions)
+                    if (J.S(s, "type") == "setMode" && J.S(s, "mode") != null) { mode = J.S(s, "mode"); UpdateFooter(); }
+            }
+            if (p.Tool == "ExitPlanMode" && mode == "plan") { mode = "default"; UpdateFooter(); }
+        }
+        claude.Send(J.Write(J.Obj("type", "control_response", "response", J.Obj("subtype", "success", "request_id", p.RequestId, "response", r))));
+        UpdateBusyLabel();
+        input.Focus();
+    }
+
+    void SetSession(string id) {
+        if (string.IsNullOrEmpty(id) || id == SessionId) return;
+        SessionId = id;
+        if (SessionChanged != null) SessionChanged(this, EventArgs.Empty);
+    }
+
+    // ---- blocks and layout
+    void AddBlock(ChatBlock b) {
+        b.HeightChanged += (s, e) => QueueReflow();
+        blocks.Add(b);
+        column.Controls.Add(b);
+        if (blocks.Count > MaxBlocks) {   // keep the window count (and the scroll height) in check
+            var old = blocks[0];
+            blocks.RemoveAt(0);
+            old.Dispose();
+        }
+        QueueReflow();
+    }
+
+    void AddNotice(string title, string text, bool error) {
+        AddBlock(new NoticeBlock(title, text, error));
+        lastTools = null;
+        followTail = true;
+    }
+
+    void SetBusy(bool on) {
+        if (on && busyBlock == null) {
+            busyBlock = new BusyBlock();
+            column.Controls.Add(busyBlock);
+            busyBlock.Begin();
+            UpdateBusyLabel();
+        } else if (!on && busyBlock != null) {
+            busyBlock.End();
+            busyBlock.Dispose();
+            busyBlock = null;
+        }
+        if (busy != on) {
+            busy = on;
+            if (BusyChanged != null) BusyChanged(this, EventArgs.Empty);
+        }
+        UpdateComposer();
+        QueueReflow();
+    }
+
+    void UpdateBusyLabel() {
+        if (busyBlock == null) return;
+        bool waiting = false;
+        foreach (var b in blocks) { var p = b as PermissionBlock; if (p != null && p.Pending) waiting = true; }
+        busyBlock.Label = waiting ? "Waiting for your answer" : "Thinking";
+        busyBlock.Invalidate();
+    }
+
+    void QueueReflow() {
+        if (reflowQueued) return;
+        if (!IsHandleCreated) { Reflow(); return; }
+        reflowQueued = true;
+        BeginInvoke(new Action(Reflow));
+    }
+
+    bool AtEnd() { return -scroller.AutoScrollPosition.Y + scroller.ClientSize.Height >= column.Height - 40; }
+
+    public void Reflow() {
+        reflowQueued = false;
+        if (IsDisposed) return;
+        int w = scroller.ClientSize.Width;
+        if (w <= 0) return;
+        int cw = Math.Max(100, Math.Min(728, w - 56));
+        bool stick = followTail;
+        int y = 28;
+        column.SuspendLayout();
+        var all = new List<ChatBlock>(blocks);
+        if (busyBlock != null) all.Add(busyBlock);
+        for (int i = 0; i < all.Count; i++) {
+            var b = all[i];
+            if (i > 0) y += b.TopGap;
+            if (b.Width != cw) b.Width = cw;
+            int h = b.Arrange(cw);
+            b.SetBounds(0, y, cw, h);
+            y += h;
+        }
+        y += 28;
+        column.ResumeLayout(false);
+        column.SetBounds(Math.Max(0, (w - cw) / 2), scroller.AutoScrollPosition.Y, cw, Math.Max(y, scroller.ClientSize.Height));
+        if (stick) scroller.AutoScrollPosition = new Point(0, column.Height);
+    }
+
+    protected override void OnLayout(LayoutEventArgs e) { base.OnLayout(e); LayoutBottom(); }
+
+    void LayoutBottom() {
+        int w = bottom.ClientSize.Width;
+        if (w <= 0) return;
+        int cw = Math.Max(140, Math.Min(768, w - 32));
+        int x = Math.Max(0, (w - cw) / 2);
+        int textW = cw - 18 - 52;
+        int lineH = input.Font.Height;
+        string probe = input.Text.Length == 0 ? "x" : (input.Text.EndsWith("\n") ? input.Text + "x" : input.Text);
+        int need = TextRenderer.MeasureText(probe, input.Font, new Size(textW, int.MaxValue),
+            TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix).Height;
+        int maxH = lineH * 10;
+        int th = Math.Max(lineH, Math.Min(maxH, need));
+        var bars = need > maxH ? ScrollBars.Vertical : ScrollBars.None;
+        if (input.ScrollBars != bars) input.ScrollBars = bars;
+        int ch = Math.Max(58, th + 34);
+        composer.SetBounds(x, 2, cw, ch);
+        input.SetBounds(18, 17, textW, th);
+        hint.Location = new Point(18, 17);
+        send.SetBounds(cw - 45, ch - 45, 32, 32);
+        int fy = composer.Bottom + 7;
+        modeLabel.Location = new Point(x + cw - modeLabel.Width - 8, fy);
+        modelLabel.Location = new Point(modeLabel.Left - modelLabel.Width - 12, fy);
+        status.SetBounds(x + 8, fy, Math.Max(10, modelLabel.Left - x - 20), modeLabel.Height);
+        int bh = fy + modeLabel.Height + 10;
+        if (bottom.Height != bh) bottom.Height = bh;
+        PlaceSlash();
+    }
+
+    void UpdateComposer() {
+        hint.Visible = input.TextLength == 0;
+        send.Active = input.Text.Trim().Length > 0;
+        send.Stop = busy && !send.Active;
+        send.Invalidate();
+        LayoutBottom();
+    }
+
+    public static string PrettyModel(string id) {
+        if (string.IsNullOrEmpty(id)) return "Claude";
+        string s = id;
+        string suffix = "";
+        int br = s.IndexOf('[');
+        if (br > 0) { suffix = " " + s.Substring(br); s = s.Substring(0, br); }
+        if (s.StartsWith("claude-")) s = s.Substring(7);
+        var parts = new List<string>();
+        foreach (string p in s.Split('-')) if (!(p.Length == 8 && Regex.IsMatch(p, "^[0-9]+$"))) parts.Add(p);
+        if (parts.Count == 0) return id;
+        string name = parts[0].Length > 0 ? char.ToUpper(parts[0][0]) + parts[0].Substring(1) : parts[0];
+        parts.RemoveAt(0);
+        return (name + (parts.Count > 0 ? " " + string.Join(".", parts.ToArray()) : "")) + suffix;
+    }
+
+    void UpdateFooter() {
+        modelLabel.Text = Model == null ? "" : PrettyModel(Model);
+        string label = mode;
+        foreach (var m in Modes) if (m[0] == mode) label = m[1];
+        modeLabel.Text = label + "  \u25BE";
+        LayoutBottom();
+    }
+
+    void ShowModeMenu() {
+        var menu = new ContextMenuStrip();
+        menu.ShowImageMargin = false;
+        foreach (var m in Modes) {
+            var item = new ToolStripMenuItem(m[1]);
+            item.ForeColor = ChatColors.Text;
+            item.Checked = m[0] == mode;
+            if (item.Checked) item.Font = ChatFonts.Bold;
+            string id = m[0];
+            item.Click += (s, e) => SetMode(id);
+            menu.Items.Add(item);
+        }
+        menu.Closed += (s, e) => BeginInvoke(new Action(menu.Dispose));
+        menu.Show(modeLabel, new Point(0, 0), ToolStripDropDownDirection.AboveRight);
+    }
+
+    void SetMode(string id) {
+        mode = id;
+        if (claude.Running) SendControl("set_permission_mode", J.Obj("mode", id));
+        UpdateFooter();
+        input.Focus();
+    }
+
+    // ---- input
+    void SendOrStop() {
+        if (input.Text.Trim().Length > 0) Submit();
+        else if (busy) Interrupt();
+        input.Focus();
+    }
+
+    void Submit() {
+        string text = input.Text;
+        if (text.Trim().Length == 0) return;
+        input.Clear();
+        slash.Visible = false;
+        SendText(text);
+    }
+
+    void InputKeyDown(object sender, KeyEventArgs e) {
+        if (slash.Visible) {
+            if (e.KeyCode == Keys.Down || e.KeyCode == Keys.Up) {
+                int i = slash.SelectedIndex + (e.KeyCode == Keys.Down ? 1 : -1);
+                slash.SelectedIndex = Math.Max(0, Math.Min(slash.Items.Count - 1, i));
+                e.SuppressKeyPress = true; e.Handled = true; return;
+            }
+            if ((e.KeyCode == Keys.Tab || e.KeyCode == Keys.Enter) && !e.Shift && slash.SelectedIndex >= 0) {
+                CompleteSlash(e.KeyCode == Keys.Enter);
+                e.SuppressKeyPress = true; e.Handled = true; return;
+            }
+            if (e.KeyCode == Keys.Escape) { slash.Visible = false; e.SuppressKeyPress = true; return; }
+        }
+        if (e.KeyCode == Keys.Enter && !e.Shift && !e.Control && !e.Alt) { e.SuppressKeyPress = true; e.Handled = true; Submit(); return; }
+        if (e.KeyCode == Keys.Escape && busy) { e.SuppressKeyPress = true; Interrupt(); }
+        if (e.Control && e.KeyCode == Keys.A) { input.SelectAll(); e.SuppressKeyPress = true; }
+    }
+
+    void UpdateSlash() {
+        string t = input.Text;
+        if (!t.StartsWith("/") || t.IndexOfAny(new[] { ' ', '\n', '\r' }) >= 0 || !input.Focused) { slash.Visible = false; return; }
+        string q = t.Substring(1).ToLowerInvariant();
+        var hits = new List<string>();
+        foreach (string c in commands) if (c.ToLowerInvariant().StartsWith(q)) hits.Add(c);
+        foreach (string c in commands) if (!hits.Contains(c) && c.ToLowerInvariant().Contains(q)) hits.Add(c);
+        if (hits.Count == 0 || (hits.Count == 1 && hits[0] == q)) { slash.Visible = false; return; }
+        slash.BeginUpdate();
+        slash.Items.Clear();
+        for (int i = 0; i < hits.Count && i < 8; i++) slash.Items.Add(hits[i]);
+        slash.SelectedIndex = 0;
+        slash.EndUpdate();
+        PlaceSlash();
+        slash.Visible = true;
+        slash.BringToFront();
+    }
+
+    void PlaceSlash() {
+        int h = slash.Items.Count * slash.ItemHeight + 2;
+        int w = Math.Min(composer.Width, 420);
+        slash.SetBounds(bottom.Left + composer.Left, bottom.Top + composer.Top - h - 6, w, h);
+    }
+
+    void CompleteSlash(bool andSend) {
+        if (slash.SelectedIndex < 0) return;
+        string cmd = "/" + slash.SelectedItem;
+        slash.Visible = false;
+        if (andSend) { input.Clear(); SendText(cmd); return; }
+        input.Text = cmd + " ";
+        input.SelectionStart = input.TextLength;
+    }
+
+    void DrawSlashItem(object sender, DrawItemEventArgs e) {
+        if (e.Index < 0) return;
+        bool sel = (e.State & DrawItemState.Selected) != 0;
+        using (var b = new SolidBrush(sel ? ChatColors.Hover : ChatColors.Box)) e.Graphics.FillRectangle(b, e.Bounds);
+        var r = new Rectangle(e.Bounds.X + 12, e.Bounds.Y, e.Bounds.Width - 16, e.Bounds.Height);
+        TextRenderer.DrawText(e.Graphics, "/" + slash.Items[e.Index], ChatFonts.Body, r, sel ? ChatColors.Bright : ChatColors.Text,
+            TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+    }
+
+    protected override void Dispose(bool disposing) {
+        if (disposing) {
+            Kill();
+            liveTimer.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}
+'@
+
 $AppDir     = Join-Path $env:APPDATA 'AgentTabs'
 $ConfigPath = Join-Path $AppDir 'config.json'
 
@@ -1077,7 +3182,7 @@ $MaxPanes   = 8                  # per tab
 # ---------------------------------------------------------------- config
 function Load-Config {
     $cfg = @{ roots = @(); projects = @(); hidden = @(); recent = @(); continue = $false; external = $false; remote = $false; glass = $false; autorun = $false
-              reopen = $true; window = $null; session = $null; sidebar = $null }
+              chat = $true; reopen = $true; window = $null; session = $null; sidebar = $null }
     if (Test-Path -LiteralPath $ConfigPath) {
         try {
             $j = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
@@ -1091,6 +3196,7 @@ function Load-Config {
             if ($j.glass)    { $cfg.glass    = [bool]$j.glass }
             if ($j.autorun)  { $cfg.autorun  = [bool]$j.autorun }
             if ($null -ne $j.reopen) { $cfg.reopen = [bool]$j.reopen }   # on unless turned off
+            if ($null -ne $j.chat)   { $cfg.chat   = [bool]$j.chat }
             if ($j.window)   { $cfg.window   = $j.window }
             if ($j.session)  { $cfg.session  = $j.session }
             if ($j.sidebar)  { $cfg.sidebar  = $j.sidebar }
@@ -1112,6 +3218,7 @@ function Save-Config {
     $script:Config.glass    = $chkGlass.Checked
     $script:Config.autorun  = $chkRun.Checked
     $script:Config.reopen   = $chkReopen.Checked
+    $script:Config.chat     = $chkChat.Checked
     $script:Config.sidebar  = @{ width = $sideBar.Width; hidden = -not $sideBar.Visible; view = $script:SideView }
     [pscustomobject]@{
         roots    = @($script:Config.roots)
@@ -1124,6 +3231,7 @@ function Save-Config {
         glass    = [bool]$script:Config.glass
         autorun  = [bool]$script:Config.autorun
         reopen   = [bool]$script:Config.reopen
+        chat     = [bool]$script:Config.chat
         window   = $script:Config.window
         session  = $script:Config.session
         sidebar  = $script:Config.sidebar
@@ -1398,15 +3506,17 @@ function Draw-ProjectItem($e, $items) {
 # ---------------------------------------------------------------- launching
 $script:HasWT = [bool](Get-Command wt.exe -ErrorAction SilentlyContinue)
 
-function Get-ClaudeCmd($proj) {
+# $resumeId continues that conversation (a pane switched over from the chat view); -NoRun leaves out /run.
+function Get-ClaudeCmd($proj, $resumeId, [switch]$NoRun) {
     $cmd = 'claude'
-    if ($chkContinue.Checked) { $cmd += ' --continue' }
+    if ($resumeId) { $cmd += " --resume $resumeId" }
+    elseif ($chkContinue.Checked) { $cmd += ' --continue' }
     if ($chkRemote.Checked) {
         # name the Remote Control session after the project; plain characters only, so no quoting is needed
         $name = ($proj.Name -replace '[^A-Za-z0-9._-]+', '-').Trim('-')
         $cmd += " --remote-control $name"
     }
-    if ($chkRun.Checked) { $cmd += ' /run' }   # first prompt: Claude's /run skill starts the project's app
+    if ($chkRun.Checked -and -not $NoRun) { $cmd += ' /run' }   # first prompt: Claude's /run skill starts the project's app
     return $cmd
 }
 
@@ -1475,19 +3585,171 @@ function Open-SideBySide {
 # Starts the console without waiting for its window: the pane shows "Starting..." and $dockTimer docks
 # the window once it appears, so opening several panes doesn't stall the launcher.
 $ConsoleTimeout = 10   # seconds for the console window to appear
-function Start-Console($proj) {
+
+# The docked consoles' look, kept in HKCU\Console\<ConsoleTitle> (only consoles started with that title use it):
+# the IDE's terminal colours on the editor background, a modern monospace font, a bar cursor. Written at every
+# start, so it follows the launcher; a change made in a console's Properties dialog lasts until then.
+$ConsoleTitle = 'AgentTabs.Console'
+$ConsolePad   = @{ Left = 10; Top = 6; Right = 4; Bottom = 2 }   # breathing room inside each pane
+$ConsoleBg    = [Palette]::Bg
+function Set-ConsoleTheme {
+    # Windows console order: black, blue, green, cyan, red, magenta, yellow, white, then the bright ones
+    $colors = @('1F1F1F', '2472C8', '0DBC79', '11A8CD', 'CD3131', 'BC3FBC', 'E5E510', 'CCCCCC',
+                '666666', '3B8EEA', '23D18B', '29B8DB', 'F14C4C', 'D670D6', 'F5F543', 'F2F2F2')
+    $face = 'Consolas'
     try {
-        # Process.Start directly: about a third of Start-Process's time, which adds up when opening a grid
-        $si = New-Object System.Diagnostics.ProcessStartInfo('conhost.exe', "cmd.exe /k $(Get-ClaudeCmd $proj)")
-        $si.UseShellExecute = $true; $si.WindowStyle = 'Hidden'; $si.WorkingDirectory = $proj.Path
-        $p = [System.Diagnostics.Process]::Start($si)
+        $fonts = (New-Object System.Drawing.Text.InstalledFontCollection).Families | ForEach-Object Name
+        foreach ($f in @('Cascadia Mono', 'Consolas')) { if ($fonts -contains $f) { $face = $f; break } }
+    } catch { }
+    try {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Console\$ConsoleTitle")
+        for ($i = 0; $i -lt 16; $i++) {
+            $rgb = [Convert]::ToInt32($colors[$i], 16)
+            $bgr = (($rgb -band 0xFF) -shl 16) -bor ($rgb -band 0xFF00) -bor (($rgb -shr 16) -band 0xFF)   # COLORREF is 0x00BBGGRR
+            $key.SetValue(('ColorTable{0:D2}' -f $i), $bgr, 'DWord')
+        }
+        $values = [ordered]@{
+            ScreenColors = 0x07; PopupColors = 0x8F           # light grey on the background; popups bright on grey
+            FaceName = $face; FontFamily = 0x36; FontWeight = 400
+            FontSize = 0x00100000                             # 16 px cell height (Ctrl+mouse wheel zooms)
+            CursorType = 1; CursorSize = 25                   # vertical bar
+            QuickEdit = 1; InsertMode = 1
+            TerminalScrolling = 1                             # no scrolling past the last line written
+        }
+        foreach ($n in $values.Keys) {
+            $v = $values[$n]
+            if ($v -is [string]) { $key.SetValue($n, $v, 'String') } else { $key.SetValue($n, [int]$v, 'DWord') }
+        }
+        $key.Close()
+    } catch { }   # the consoles then just look like ordinary ones
+}
+Set-ConsoleTheme
+
+function Start-Console($proj, $resumeId, [switch]$NoRun) {
+    try {
+        $p = [ConsoleDock]::StartConsole("cmd.exe /k $(Get-ClaudeCmd $proj $resumeId -NoRun:$NoRun)", $proj.Path, $ConsoleTitle)
     } catch {
         [System.Windows.Forms.MessageBox]::Show("Could not start a console for $($proj.Name).`n`n$_", 'Agent Tabs', 'OK', 'Error') | Out-Null
         return $null
     }
     Note-Recent $proj
     $dockTimer.Start()
-    return [pscustomobject]@{ Proc = $p; Hwnd = [IntPtr]::Zero }
+    return [pscustomobject]@{ Mode = 'console'; Proc = $p; Hwnd = [IntPtr]::Zero; ResumeId = $resumeId }
+}
+
+# ---- chat sessions
+# A chat pane runs "claude -p" in stream-json mode inside a ChatView instead of docking a console. Both kinds keep
+# their conversations in the same transcripts, so switching a pane between them carries the conversation over.
+
+# Claude Code's transcripts for a folder: ~/.claude/projects/<the path with every other character as '-'>
+function Get-TranscriptDir($path) {
+    $home_ = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.claude' }
+    $dir = Join-Path (Join-Path $home_ 'projects') ($path -replace '[^A-Za-z0-9]', '-')
+    if (Test-Path -LiteralPath $dir -PathType Container) { return $dir }
+    return $null
+}
+
+# The newest conversation in a project (optionally only one written to since $since): its id and transcript.
+function Find-LatestSession($path, $since) {
+    $dir = Get-TranscriptDir $path
+    if (-not $dir) { return $null }
+    $f = Get-ChildItem -LiteralPath $dir -Filter '*.jsonl' -File -ErrorAction SilentlyContinue |
+         Where-Object { $_.BaseName -match '^[0-9a-f]{8}-[0-9a-f-]{27}$' -and (-not $since -or $_.LastWriteTime -ge $since) } |
+         Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($f) { return [pscustomobject]@{ Id = $f.BaseName; File = $f.FullName } }
+    return $null
+}
+
+function Find-SessionFile($path, $id) {
+    $dir = Get-TranscriptDir $path
+    if (-not $dir -or -not $id) { return $null }
+    $f = Join-Path $dir "$id.jsonl"
+    if (Test-Path -LiteralPath $f) { return $f }
+    return $null
+}
+
+# Starts a session for a new pane: a chat or a console, as $mode says. By default it's a chat when Chat view is on,
+# except with Remote Control on: only a console session can be reached from the Claude app.
+function Start-Session($proj, $mode) {
+    if (-not $mode) { $mode = if ($chkChat.Checked -and -not $chkRemote.Checked) { 'chat' } else { 'console' } }
+    if ($mode -ne 'chat') { return (Start-Console $proj) }
+    Note-Recent $proj
+    $resume = $null
+    if ($chkContinue.Checked) { $s = Find-LatestSession $proj.Path; if ($s) { $resume = $s.Id } }
+    return [pscustomobject]@{ Mode = 'chat'; Proc = $null; Hwnd = [IntPtr]::Zero; ResumeId = $resume }
+}
+
+# Puts a ChatView into the pane, shows the conversation so far when resuming one, and starts claude.
+function Start-PaneChat($pane, $resumeId, [switch]$FirstStart) {
+    $chat = New-Object ChatView
+    $chat.Dock = 'Fill'
+    $chat.Tag = $pane
+    $chat.add_BusyChanged({ $sessList.Invalidate() })
+    $pane.View.Controls.Add($chat)
+    $pane.Chat = $chat
+    $pane.ResumeId = $resumeId
+    if ($resumeId) {
+        $file = Find-SessionFile $pane.Project.Path $resumeId
+        if ($file) { $chat.LoadHistory($file) }
+    }
+    $chat.Start($pane.Project.Path, $(if ($resumeId) { "--resume $resumeId" } else { '' }))
+    if ($FirstStart -and $chkRun.Checked) { $chat.SendText('/run') }
+}
+
+# Closes a docked console and waits (up to 3 s) for claude to exit, so its transcript is complete.
+function Stop-PaneConsole($pane) {
+    if (-not $pane.Proc -or $pane.Proc.HasExited) { return }
+    if ($pane.Hwnd -ne [IntPtr]::Zero) { [void][ConsoleDock]::PostMessage($pane.Hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }   # WM_CLOSE
+    if (-not $pane.Proc.WaitForExit(3000)) { & taskkill.exe /T /F /PID $pane.Proc.Id 2>&1 | Out-Null }
+}
+
+# Switches a pane between the chat view and the console, continuing the same conversation.
+function Switch-PaneMode($pane) {
+    if (-not $pane -or $pane.Closing) { return }
+    if ($pane.Mode -eq 'chat') {
+        $id = if ($pane.Chat.SessionId) { $pane.Chat.SessionId } else { $pane.ResumeId }
+        $pane.Chat.StopAndWait(3000)
+        $c = Start-Console $pane.Project $id -NoRun
+        if (-not $c) { return }   # the chat stays, stopped; sending a message starts it again
+        $pane.View.Controls.Remove($pane.Chat)
+        $pane.Chat.Dispose()
+        $pane.Chat = $null
+        $pane.Mode = 'console'; $pane.Proc = $c.Proc; $pane.Hwnd = [IntPtr]::Zero; $pane.ResumeId = $id
+        $pane.Started = Get-Date; $pane.Failed = $false; $pane.Fresh = $true
+        $pane.View.Controls.Add((New-StartingLabel))
+    } else {
+        if ($pane.Hwnd -eq [IntPtr]::Zero) { return }   # still starting
+        # the console's conversation: the transcript written since it started, else the one it resumed
+        $s = Find-LatestSession $pane.Project.Path $pane.Started.AddSeconds(-2)
+        $id = if ($s) { $s.Id } else { $pane.ResumeId }
+        Stop-PaneConsole $pane
+        foreach ($c in @($pane.View.Controls)) { $c.Dispose() }
+        $pane.Mode = 'chat'; $pane.Proc = $null; $pane.Hwnd = [IntPtr]::Zero
+        Start-PaneChat $pane $id
+    }
+    Update-ModeButton $pane
+    Set-ActivePane $pane $true
+    $sessList.Invalidate()
+    $script:SavePending = $true
+}
+
+function Update-ModeButton($pane) {
+    $chat = ($pane.Mode -eq 'chat')
+    $pane.ModeButton.Glyph = if ($chat) { 'Terminal' } else { 'Chat' }
+    $script:Tip.SetToolTip($pane.ModeButton, $(if ($chat) { 'Switch to the terminal (same conversation)' } else { 'Switch to the chat view (same conversation)' }))
+}
+
+# A pane has finished when its console or claude process has exited.
+function Test-PaneExited($pane) {
+    if ($pane.Mode -eq 'chat') { return -not $pane.Chat.Running }
+    return $pane.Proc.HasExited
+}
+
+function New-StartingLabel {
+    $l = New-Object System.Windows.Forms.Label   # until the console window is docked
+    $l.Dock = 'Fill'; $l.TextAlign = 'MiddleCenter'
+    $l.ForeColor = [Palette]::Muted; $l.Text = "Starting$Ell"
+    return $l
 }
 
 # Docks a started console into its pane once its window exists.
@@ -1503,7 +3765,7 @@ function Dock-Console($pane) {
 function Update-PendingConsoles {
     $waiting = 0
     foreach ($pane in (Get-AllPanes)) {
-        if ($pane.Hwnd -ne [IntPtr]::Zero -or $pane.Failed -or $pane.Closing) { continue }   # closed while starting: not a failure
+        if ($pane.Mode -eq 'chat' -or $pane.Hwnd -ne [IntPtr]::Zero -or $pane.Failed -or $pane.Closing) { continue }   # closed while starting: not a failure
         $h = if ($pane.Proc.HasExited) { [IntPtr]::Zero } else { [ConsoleDock]::FindConsoleWindow($pane.Proc.Id) }
         if ($h -ne [IntPtr]::Zero) { $pane.Hwnd = $h; Dock-Console $pane; continue }
         if ($pane.Proc.HasExited -or ((Get-Date) - $pane.Started).TotalSeconds -gt $ConsoleTimeout) {
@@ -1557,25 +3819,25 @@ function New-Pane($tab, $proj, $console) {
     $btns.Padding = '0,3,4,0'; $btns.BackColor = [System.Drawing.Color]::Transparent
 
     $view = New-Object System.Windows.Forms.Panel
-    $view.Dock = 'Fill'; $view.BackColor = [System.Drawing.Color]::Black
-    $starting = New-Object System.Windows.Forms.Label   # until the console window is docked
-    $starting.Dock = 'Fill'; $starting.TextAlign = 'MiddleCenter'
-    $starting.ForeColor = [Palette]::Muted; $starting.Text = "Starting$Ell"
-    $view.Controls.Add($starting)
+    $view.Dock = 'Fill'; $view.BackColor = $ConsoleBg   # the console's own background, so the padding blends in
+    if ($console.Mode -ne 'chat') { $view.Controls.Add((New-StartingLabel)) }
 
     $pane = [pscustomobject]@{
-        Proc = $console.Proc; Hwnd = $console.Hwnd; Project = $proj; Closing = $null; Fresh = $true
-        Started = (Get-Date); Failed = $false
-        Tab = $tab; Frame = $frame; View = $view; Header = $header; NameLabel = $title
+        Mode = $console.Mode; Proc = $console.Proc; Hwnd = $console.Hwnd; Chat = $null; ResumeId = $console.ResumeId
+        Project = $proj; Closing = $null; Fresh = $true; Started = (Get-Date); Failed = $false
+        Tab = $tab; Frame = $frame; View = $view; Header = $header; NameLabel = $title; ModeButton = $null
     }
 
-    foreach ($spec in @(@('SplitRight', 'Split right (side by side)'), @('SplitDown', 'Split down (stacked)'),
+    foreach ($spec in @(@('Chat', ''), @('SplitRight', 'Split right (side by side)'), @('SplitDown', 'Split down (stacked)'),
                         @('More', 'More: pop out to a new tab, move into another tab'), @('Close', 'Close pane'))) {
         $b = New-Object GlyphButton
         $b.Glyph = $spec[0]; $b.Danger = ($spec[0] -eq 'Close'); $b.Margin = '1,0,1,0'; $b.Tag = $pane
         $script:Tip.SetToolTip($b, $spec[1])
+        if ($spec[0] -eq 'Chat') { $pane.ModeButton = $b }
         $b.Add_Click({
             switch ("$($this.Glyph)") {
+                'Chat'       { Switch-PaneMode $this.Tag }
+                'Terminal'   { Switch-PaneMode $this.Tag }
                 'SplitRight' { Split-Interactive $this.Tag 'Vertical' }
                 'SplitDown'  { Split-Interactive $this.Tag 'Horizontal' }
                 'More'       { $paneMenu.Show($this, (New-Object System.Drawing.Point(0, $this.Height))) }
@@ -1594,9 +3856,12 @@ function New-Pane($tab, $proj, $console) {
     $header.Controls.AddRange(@($title, $btns, $badge))
     $view.Tag = $pane
     $view.Add_Resize({ Fit-Pane $this.Tag })
+    $view.Add_MouseDown({ Set-ActivePane $this.Tag $true })   # a click in the padding around the console
 
     $frame.Controls.AddRange(@($view, $header))
     $tab.Panes.Add($pane)
+    Update-ModeButton $pane
+    if ($pane.Mode -eq 'chat') { Start-PaneChat $pane $console.ResumeId -FirstStart }
     return $pane
 }
 
@@ -1606,8 +3871,8 @@ function Attach-Pane($pane) {
     Update-TabTitle $pane.Tab
 }
 
-function Open-InNewTab($proj) {
-    $c = Start-Console $proj
+function Open-InNewTab($proj, $mode) {
+    $c = Start-Session $proj $mode
     if (-not $c) { return $null }
     $tab = New-Tab
     $pane = New-Pane $tab $proj $c
@@ -1652,8 +3917,8 @@ function Insert-Beside($target, $pane, $orientation) {
 }
 
 # Splits $pane with a new session for $proj.
-function Split-Pane($pane, $orientation, $proj) {
-    $c = Start-Console $proj
+function Split-Pane($pane, $orientation, $proj, $mode) {
+    $c = Start-Session $proj $mode
     if (-not $c) { return $null }
     $tab = $pane.Tab
     $new = New-Pane $tab $proj $c
@@ -1930,13 +4195,14 @@ function Update-OpenMarks {
 function Fit-Pane($pane) {
     if (-not $pane -or -not [ConsoleDock]::IsWindow($pane.Hwnd)) { return }
     $r = $pane.View.ClientRectangle
-    # conhost only starts painting after it sees a real size change, so nudge it by a pixel first
-    [void][ConsoleDock]::MoveWindow($pane.Hwnd, 0, 0, [Math]::Max(1, $r.Width - 1), $r.Height, $false)
-    [void][ConsoleDock]::MoveWindow($pane.Hwnd, 0, 0, $r.Width, $r.Height, $true)
+    [ConsoleDock]::Fit($pane.Hwnd, $ConsolePad.Left, $ConsolePad.Top,
+        $r.Width - $ConsolePad.Left - $ConsolePad.Right, $r.Height - $ConsolePad.Top - $ConsolePad.Bottom)
 }
 
 function Focus-Pane($pane) {
-    if ($pane -and [ConsoleDock]::IsWindow($pane.Hwnd)) { [void][ConsoleDock]::SetFocus($pane.Hwnd) }
+    if (-not $pane) { return }
+    if ($pane.Mode -eq 'chat') { $pane.Chat.FocusInput() }
+    elseif ([ConsoleDock]::IsWindow($pane.Hwnd)) { [void][ConsoleDock]::SetFocus($pane.Hwnd) }
 }
 
 # Ask the console to close (sends CTRL_CLOSE to claude); the timer removes the pane once it exits.
@@ -1945,6 +4211,7 @@ function Close-Pane($pane) {
     $pane.Closing = (Get-Date).AddSeconds(3)
     $pane.NameLabel.Text = "$($pane.Project.Name) (closing$Ell)"
     $sessList.Invalidate()
+    if ($pane.Mode -eq 'chat') { $pane.Chat.Shutdown(); return }   # Update-Sessions removes the pane once claude exits
     if ($pane.Hwnd -eq [IntPtr]::Zero) {   # still starting: nothing to ask yet
         if (-not $pane.Proc.HasExited) { & taskkill.exe /T /F /PID $pane.Proc.Id 2>&1 | Out-Null }
         return
@@ -1960,7 +4227,9 @@ function Close-Tab($tab) {
 # Clicking into a console makes its pane the active one and gives it keyboard focus.
 function Activate-PaneAt($hwnd) {
     foreach ($p in (Get-SelectedTab).Panes) {
-        if ($p.Hwnd -eq $hwnd -or [UiNative]::IsChild($p.Hwnd, $hwnd)) { Set-ActivePane $p $true; return }
+        # a chat is our own window: activate its pane but leave the focus where the click put it
+        if ($p.Mode -eq 'chat') { if ([UiNative]::IsChild($p.View.Handle, $hwnd)) { Set-ActivePane $p $false; return } }
+        elseif ($p.Hwnd -eq $hwnd -or [UiNative]::IsChild($p.Hwnd, $hwnd)) { Set-ActivePane $p $true; return }
     }
 }
 
@@ -1969,6 +4238,10 @@ function Activate-PaneAt($hwnd) {
 function Update-Sessions {
     if ($script:Keys) { $script:Keys.PaneKeys = ((Get-SelectedTab).Panes.Count -gt 1) }
     foreach ($pane in (Get-AllPanes)) {
+        if ($pane.Mode -eq 'chat') {   # a chat stays open when claude exits (sending starts it again) until it's closed
+            if ($pane.Closing -and (-not $pane.Chat.Running -or (Get-Date) -gt $pane.Closing)) { $pane.Chat.Kill(); Remove-Pane $pane }
+            continue
+        }
         $starting = ($pane.Hwnd -eq [IntPtr]::Zero) -and -not $pane.Failed -and -not $pane.Closing   # $dockTimer reports those
         if ($pane.Proc.HasExited -and -not $starting) {
             Remove-Pane $pane
@@ -2005,7 +4278,7 @@ function Get-Layout($ctl, $tab) {
         }
     }
     $pane = $tab.Panes | Where-Object { $_.Frame -eq $ctl } | Select-Object -First 1
-    return @{ path = $pane.Project.Path }
+    return @{ path = $pane.Project.Path; mode = $pane.Mode }
 }
 
 function Save-Session {
@@ -2034,19 +4307,20 @@ function Resolve-Layout($node) {
         return @{ split = "$($node.split)"; ratio = $ratio; a = $a; b = $b }
     }
     $p = Get-ProjectAt $node.path
-    if ($p) { return @{ proj = $p } }
+    if ($p) { return @{ proj = $p; mode = $node.mode } }   # no mode (saved by an older version): the Chat view setting
     return $null
 }
 
 function Get-FirstLeaf($node) {
     while ($node.split) { $node = $node.a }
-    return $node.proj
+    return $node
 }
 
 # Grows $pane (already showing the tree's first project) into the tree; returns the tree as actually built.
 function Build-Layout($node, $pane) {
     if (-not $node.split) { return $node }
-    $new = Split-Pane $pane $node.split (Get-FirstLeaf $node.b)
+    $leaf = Get-FirstLeaf $node.b
+    $new = Split-Pane $pane $node.split $leaf.proj $leaf.mode
     if (-not $new) { return (Build-Layout $node.a $pane) }   # that side's console failed to start: leave it out
     $a = Build-Layout $node.a $pane
     $b = Build-Layout $node.b $new
@@ -2070,7 +4344,8 @@ function Restore-Session {
             $node = Resolve-Layout $t.layout
             if (-not $node) { continue }
             $lblStatus.Text = "Reopening tabs from last time$Ell"
-            $first = Open-InNewTab (Get-FirstLeaf $node)
+            $leaf = Get-FirstLeaf $node
+            $first = Open-InNewTab $leaf.proj $leaf.mode
             if (-not $first) { continue }
             $tab = $first.Tab
             $built = Build-Layout $node $first
@@ -2630,7 +4905,9 @@ $sessList.Add_DrawItem({
     }
     $x = $b.X + $(if ($it.Indent) { 30 } else { 16 })
     [Glyphs]::DrawAvatar($g, $it.Pane.Project.Name, (New-Object System.Drawing.Rectangle($x, ($b.Y + 5), 16, 16)), [System.Drawing.Color]::Transparent, $false)
-    $state = if ($it.Pane.Closing) { "closing$Ell" } elseif ($it.Pane.Hwnd -eq [IntPtr]::Zero) { "starting$Ell" } else { '' }
+    $state = if ($it.Pane.Closing) { "closing$Ell" }
+             elseif ($it.Pane.Mode -eq 'chat') { if ($it.Pane.Chat.Busy) { "working$Ell" } else { 'chat' } }
+             elseif ($it.Pane.Hwnd -eq [IntPtr]::Zero) { "starting$Ell" } else { '' }
     $stateW = if ($state) { [System.Windows.Forms.TextRenderer]::MeasureText($state, $script:SmallFont).Width } else { 0 }
     $r = New-Object System.Drawing.Rectangle(($x + 24), $b.Y, ($b.Right - $x - 24 - $stateW - 12), $b.Height)
     [System.Windows.Forms.TextRenderer]::DrawText($g, $it.Pane.Project.Name, $script:UiFont, $r, $(if ($active) { [Palette]::TextBright } else { [Palette]::Text }), $script:CellFormat)
@@ -2698,6 +4975,7 @@ $chkReopen   = New-Check 'Reopen tabs' ([bool]$script:Config.reopen)
 $chkContinue = New-Check 'Resume last chat' ([bool]$script:Config.continue)
 $chkRemote   = New-Check 'Remote Control' ([bool]$script:Config.remote)
 $chkRun      = New-Check 'Run on open' ([bool]$script:Config.autorun)
+$chkChat     = New-Check 'Chat view' ([bool]$script:Config.chat)
 $chkExternal = New-Check 'External terminal' ([bool]$script:Config.external)
 $chkGlass    = New-Check 'Glass window' ([bool]$script:Config.glass)
 $script:StartupCmd = Get-StartWithWindows
@@ -2714,8 +4992,9 @@ $projBtns.Controls.AddRange(@($btnRoots2, $btnAdd2))
 
 $settingRows = @(
     (New-SettingGroup 'Sessions'),
+    (New-SettingRow $chkChat 'Open sessions as a chat, like the Claude app, instead of the terminal. The chat/terminal button in each pane''s header switches that pane, keeping the conversation. With Remote Control on, sessions open in the terminal.'),
     (New-SettingRow $chkContinue 'Continue the most recent conversation in each project (claude --continue).'),
-    (New-SettingRow $chkRemote 'Start every session with Remote Control on (claude --remote-control <project>), so you can reach it from the Claude app.'),
+    (New-SettingRow $chkRemote 'Start every session with Remote Control on (claude --remote-control <project>), so you can reach it from the Claude app. Sessions then open in the terminal, since chat panes can''t use it.'),
     (New-SettingRow $chkRun "Send /run as each session's first prompt, so Claude starts the project's app as it opens."),
     (New-SettingRow $chkExternal 'Open projects in Windows Terminal instead of inside the launcher.'),
     (New-SettingGroup 'Window'),
@@ -2808,6 +5087,7 @@ function Update-StatusItems {
     $n = @(Get-AllPanes).Count
     $lblSessions.Text = if ($n -eq 1) { '1 session' } elseif ($n -gt 1) { "$n sessions" } else { 'No sessions' }
     $on = @()
+    if ($chkChat.Checked)     { $on += 'Chat' }
     if ($chkContinue.Checked) { $on += 'Resume' }
     if ($chkRemote.Checked)   { $on += 'Remote Control' }
     if ($chkRun.Checked)      { $on += '/run' }
@@ -2873,8 +5153,10 @@ $miPanePop    = $paneMenu.Items.Add('Pop out to new tab')
 $miPaneMove   = New-MenuItem 'Move into tab' $null
 [void]$paneMenu.Items.Add($miPaneMove)
 [void]$paneMenu.Items.Add('-')
+$miPaneMode   = $paneMenu.Items.Add('Switch to terminal')
 $miPaneFolder = $paneMenu.Items.Add('Open folder in Explorer')
 $miPaneClose  = $paneMenu.Items.Add('Close pane')
+$miPaneMode.Add_Click({ Switch-PaneMode $script:MenuPane })
 $miPaneSplitR.Add_Click({ Split-Interactive $script:MenuPane 'Vertical' })
 $miPaneSplitD.Add_Click({ Split-Interactive $script:MenuPane 'Horizontal' })
 $miPanePop.Add_Click({ Pop-OutPane $script:MenuPane })
@@ -2883,6 +5165,7 @@ $miPaneClose.Add_Click({ Close-Pane $script:MenuPane })
 $paneMenu.Add_Opening({
     $script:MenuPane = $paneMenu.SourceControl.Tag
     $miPanePop.Enabled = ($script:MenuPane.Tab.Panes.Count -gt 1)
+    $miPaneMode.Text = if ($script:MenuPane.Mode -eq 'chat') { 'Switch to terminal' } else { 'Switch to chat view' }
     Fill-MoveTargets $miPaneMove 'pane' $script:MenuPane $script:MenuPane.Tab
 })
 
@@ -2959,6 +5242,7 @@ $chkReopen.Add_CheckedChanged({ Save-Config })
 $chkContinue.Add_CheckedChanged({ Save-Config; Update-StatusItems })
 $chkRemote.Add_CheckedChanged({ Save-Config; Update-StatusItems })
 $chkRun.Add_CheckedChanged({ Save-Config; Update-StatusItems })
+$chkChat.Add_CheckedChanged({ Save-Config; Update-StatusItems })
 $chkStartup.Add_CheckedChanged({
     try { Set-StartWithWindows $chkStartup.Checked }
     catch { $lblStatus.Text = "Couldn't change Start with Windows: $_" }
@@ -3047,12 +5331,13 @@ $form.Add_FormClosing({
     $sessionTimer.Stop()
     foreach ($p in $open) { Close-Pane $p }
     $deadline = (Get-Date).AddSeconds(3)
-    while ((Get-Date) -lt $deadline -and @($open | Where-Object { -not $_.Proc.HasExited }).Count -gt 0) {
+    while ((Get-Date) -lt $deadline -and @($open | Where-Object { -not (Test-PaneExited $_) }).Count -gt 0) {
         [System.Windows.Forms.Application]::DoEvents()
         Start-Sleep -Milliseconds 50
     }
     foreach ($p in $open) {
-        if (-not $p.Proc.HasExited) { & taskkill.exe /T /F /PID $p.Proc.Id 2>&1 | Out-Null }
+        if ($p.Mode -eq 'chat') { $p.Chat.Kill() }
+        elseif (-not $p.Proc.HasExited) { & taskkill.exe /T /F /PID $p.Proc.Id 2>&1 | Out-Null }
     }
 })
 

@@ -1,8 +1,9 @@
 # Agent Tabs
 
 A small Windows app for opening [Claude Code](https://claude.com/claude-code) in your projects.
-It lists your project folders; open one and Claude Code runs in a tab inside the launcher.
-Tabs can be split into side-by-side or stacked panes, one Claude session per pane.
+It lists your project folders; open one and Claude Code runs in a tab inside the launcher, either as a chat
+that looks like the Claude app or in a terminal. Tabs can be split into side-by-side or stacked panes, one Claude
+session per pane.
 
 The window is laid out like an IDE: an activity bar on the left picks what the side bar shows (Projects,
 Open sessions or Settings), sessions open as tabs in the editor area, and a status bar runs along the bottom.
@@ -66,16 +67,43 @@ In the Projects view:
 The first tab, **Welcome**, has links for getting started, your recent projects and a list of keyboard shortcuts.
 Each pane's header has buttons to split right or split down, and a **...** menu to pop the pane out into its own tab or move it into another tab.
 
+### Chat view
+
+With **Chat view** on (the default), sessions open as a chat like the Claude app: your messages in bubbles,
+Claude's replies as formatted text with code blocks, and tool use folded into lines such as "Ran a command, edited
+2 files" that you can click to see the details. When Claude needs permission, the chat shows a card with
+**Allow**, **Always allow** and **Deny**.
+
+- **Enter** sends and **Shift+Enter** starts a new line. Type **/** for a list of commands.
+- While Claude works, the send button turns into a stop button; **Esc** also stops it.
+- Below the box are the model and the permission mode (Ask before edits, Edit automatically, Plan mode or Auto mode). Click the mode to change it.
+- Right-click a message to copy it, or use the **Copy** button on a code block.
+
+The button at the left of each pane's header switches that pane between the chat and the terminal, keeping the
+conversation: the terminal resumes the same conversation, and the chat shows it again. Use the terminal for what
+the chat doesn't do, such as Claude Code's menus (`/model`, `/resume`) and Remote Control. With **Remote Control**
+on, new sessions open in the terminal so the Claude app can reach them.
+
+The chat runs `claude -p` in streaming JSON mode, which skips Claude Code's "Do you trust this folder?" check.
+Only open folders you trust as chats.
+
+### Terminal
+
+Sessions in the terminal use their own console theme: the IDE's terminal colours on the editor background, Cascadia Mono
+(or Consolas where Cascadia isn't installed), a bar cursor and a little padding. The scroll bar is hidden;
+scroll with the mouse wheel, and use **Ctrl+mouse wheel** to make the text bigger or smaller.
+
 The status bar shows the number of open sessions and which session options are on. Click either one to open the matching view.
 
 Options in the Settings view:
 
 | Option | What it does |
 |---|---|
+| Chat view | Opens sessions as a chat instead of in the terminal (see [Chat view](#chat-view)) |
 | Start with Windows | Opens the launcher when you sign in to Windows (a per-user entry under `HKCU\...\CurrentVersion\Run`). With Reopen tabs and Remote Control also on, your last tabs come back as Remote Control sessions you can reach from the Claude app |
 | Reopen tabs | Restores the tabs and split layout you had open when you last closed the launcher |
 | Resume last chat | Starts each session with `claude --continue` |
-| Remote Control | Starts each session with `claude --remote-control <project>` |
+| Remote Control | Starts each session with `claude --remote-control <project>`. Sessions then open in the terminal |
 | Run on open | Sends `/run` as each session's first prompt, so Claude starts the project's app when it opens (also applies to tabs reopened at startup) |
 | External terminal | Opens projects in Windows Terminal instead of inside the launcher |
 | Glass window | Makes the window slightly see-through |
@@ -127,6 +155,7 @@ These work while the launcher itself has focus (not inside a session):
 | Path | Contents |
 |---|---|
 | `%APPDATA%\AgentTabs\config.json` | Settings: root folders, pinned and hidden projects, options, window position, side bar, open tabs |
+| `HKCU\Console\AgentTabs.Console` | The sessions' console theme, rewritten each time the launcher starts. Only consoles the launcher opens use it |
 | `%LOCALAPPDATA%\AgentTabs\error.log` | Details of any error that stopped the launcher from starting |
 | `%LOCALAPPDATA%\AgentTabs\types\` | Cached compiled helpers, so the launcher starts faster (safe to delete) |
 | `%LOCALAPPDATA%\AgentTabs\AgentTabs.ps1` | The script copied out of the exe |
