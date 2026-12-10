@@ -2955,12 +2955,21 @@ public class AttachmentStrip : Control {
 }
 
 // The message box. Raises PasteRequested before a paste (Ctrl+V, Shift+Insert or the menu) so images can be taken.
+// Draws its own placeholder while empty (a multiline TextBox has no cue banner, and a label on top hides the caret).
 public class ComposerInput : TextBox {
     public Func<bool> PasteRequested;   // returns true when it handled the paste
+    public string Cue = "";
+    public Color CueColor = Color.Gray;
     protected override void WndProc(ref Message m) {
         if (m.Msg == 0x0302 && PasteRequested != null && PasteRequested()) return;   // WM_PASTE
         base.WndProc(ref m);
+        if (m.Msg == 0x000F && TextLength == 0 && Cue.Length > 0) {   // WM_PAINT
+            using (var g = Graphics.FromHwnd(Handle))
+                TextRenderer.DrawText(g, Cue, Font, new Rectangle(1, 0, ClientSize.Width - 1, ClientSize.Height), CueColor, BackColor,
+                    TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.TextBoxControl);
+        }
     }
+    protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); if (TextLength <= 1) Invalidate(); }
 }
 
 public class ComposerBox : Panel {
@@ -3026,7 +3035,7 @@ public class ChatView : UserControl {
     readonly ComposerBox composer;
     readonly ComposerInput input;
     readonly AttachmentStrip attach;
-    readonly Label hint, status, modelLabel, modeLabel;
+    readonly Label status, modelLabel, modeLabel;
     readonly SendButton send;
     readonly ListBox slash;
     readonly System.Windows.Forms.Timer liveTimer;
@@ -3070,10 +3079,8 @@ public class ChatView : UserControl {
         input.Multiline = true; input.AcceptsReturn = true; input.WordWrap = true;
         input.BorderStyle = BorderStyle.None; input.ScrollBars = ScrollBars.None;
         input.BackColor = ChatColors.Box; input.ForeColor = ChatColors.Bright; input.Font = ChatFonts.Body;
-        hint = new Label();
-        hint.Text = "Type / for commands, or paste an image"; hint.AutoSize = true; hint.Font = ChatFonts.Body;
-        hint.ForeColor = ChatColors.Faint; hint.BackColor = ChatColors.Box; hint.Cursor = Cursors.IBeam;
-        hint.Click += (s, e) => input.Focus();
+        input.Cue = "Type / for commands, or paste an image";
+        input.CueColor = ChatColors.Faint;
         composer.Click += (s, e) => input.Focus();
         send = new SendButton();
         send.Click += (s, e) => SendOrStop();
@@ -3081,11 +3088,10 @@ public class ChatView : UserControl {
         attach.Visible = false;
         attach.ItemsChanged += (s, e) => UpdateComposer();
         composer.Controls.Add(attach);
-        composer.Controls.Add(hint);
         composer.Controls.Add(input);
         composer.Controls.Add(send);
         input.PasteRequested = PasteImages;
-        foreach (Control c in new Control[] { composer, input, hint, attach, send }) {
+        foreach (Control c in new Control[] { composer, input, attach, send }) {
             c.AllowDrop = true;
             c.DragEnter += OnDragEnter;
             c.DragDrop += OnDragDrop;
@@ -3618,7 +3624,6 @@ public class ChatView : UserControl {
         int ch = Math.Max(58, th + 34) + stripH;
         composer.SetBounds(x, 2, cw, ch);
         input.SetBounds(18, 17 + stripH, textW, th);
-        hint.Location = new Point(18, 17 + stripH);
         send.SetBounds(cw - 45, ch - 45, 32, 32);
         int fy = composer.Bottom + 7;
         modeLabel.Location = new Point(x + cw - modeLabel.Width - 8, fy);
@@ -3630,7 +3635,6 @@ public class ChatView : UserControl {
     }
 
     void UpdateComposer() {
-        hint.Visible = input.TextLength == 0;
         send.Active = input.Text.Trim().Length > 0 || attach.Items.Count > 0;
         send.Stop = busy && !send.Active;
         send.Invalidate();
