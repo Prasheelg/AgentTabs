@@ -72,19 +72,20 @@ Each pane's header has buttons to split right or split down, and a **...** menu 
 With **Chat view** on (the default), sessions open as a chat like the Claude app: your messages in bubbles,
 Claude's replies as formatted text with code blocks, and tool use folded into lines such as "Ran a command, edited
 2 files" that you can click to see the details. When Claude needs permission, the chat shows a card with
-**Allow**, **Always allow** and **Deny**. When Claude asks you a question, the chat shows its options to pick
+**Allow**, **Always allow** and **Deny**; for a file edit it shows the change as a diff, with line numbers. When Claude asks you a question, the chat shows its options to pick
 from (one or several, as the question allows) and a box for your own answer; **Skip** declines to answer.
 
 - **Enter** sends and **Shift+Enter** starts a new line. Type **/** for a list of commands.
 - Paste an image (**Ctrl+V**, e.g. a screenshot or a copied image file) or drop image files on the message box to
   attach them, up to 10 per message. Large images are scaled down to 2000 px on the longest side.
 - While Claude works, the send button turns into a stop button; **Esc** also stops it.
-- Below the box are the model and the permission mode (Ask before edits, Edit automatically, Plan mode or Auto mode). Click the mode to change it.
+- Below the box are the model and the permission mode (Ask before edits, Edit automatically, Plan mode or Auto mode).
+  Click either to change it. A model picked here carries over when the pane switches to the terminal.
 - Right-click a message to copy it, or use the **Copy** button on a code block.
 
 The button at the left of each pane's header switches that pane between the chat and the terminal, keeping the
 conversation: the terminal resumes the same conversation, and the chat shows it again. Use the terminal for what
-the chat doesn't do, such as Claude Code's menus (`/model`, `/resume`) and Remote Control. With **Remote Control**
+the chat doesn't do, such as Claude Code's menus (`/config`, `/resume`) and Remote Control. With **Remote Control**
 on, new sessions open in the terminal so the Claude app can reach them.
 
 The chat runs `claude -p` in streaming JSON mode, which skips Claude Code's "Do you trust this folder?" check.

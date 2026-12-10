@@ -2311,6 +2311,243 @@ public class PermissionEventArgs : EventArgs {
     public PermissionEventArgs(string choice) { Choice = choice; }
 }
 
+// ------------------------------------------------------------------ diffs
+// One row of a diff. Kind: ' ' unchanged, '-' removed, '+' added, '~' skipped lines. Num is the line number in the
+// old file for '-' and in the new file otherwise; 0 when unknown.
+public class DiffLine {
+    public char Kind; public int Num; public string Text;
+    public DiffLine(char kind, int num, string text) { Kind = kind; Num = num; Text = text; }
+}
+
+public static class LineDiff {
+    static string[] SplitLines(string s) {
+        s = (s ?? "").Replace("\r\n", "\n");
+        if (s.EndsWith("\n")) s = s.Substring(0, s.Length - 1);
+        return s.Length == 0 ? new string[0] : s.Split('\n');
+    }
+
+    // Line diff of a -> b, numbering from oldStart / newStart (0: no numbers).
+    public static List<DiffLine> Compare(string a, string b, int oldStart, int newStart) {
+        string[] A = SplitLines(a), B = SplitLines(b);
+        var res = new List<DiffLine>();
+        int o = oldStart, n = newStart;
+        int pre = 0;
+        while (pre < A.Length && pre < B.Length && A[pre] == B[pre]) pre++;
+        int suf = 0;
+        while (suf < A.Length - pre && suf < B.Length - pre && A[A.Length - 1 - suf] == B[B.Length - 1 - suf]) suf++;
+        for (int i = 0; i < pre; i++) { res.Add(new DiffLine(' ', n, B[i])); o = Next(o); n = Next(n); }
+        int rn = A.Length - pre - suf, rm = B.Length - pre - suf;
+        if ((long)rn * rm <= 4000000) {
+            var L = new int[rn + 1, rm + 1];
+            for (int i = rn - 1; i >= 0; i--)
+                for (int j = rm - 1; j >= 0; j--)
+                    L[i, j] = A[pre + i] == B[pre + j] ? L[i + 1, j + 1] + 1 : Math.Max(L[i + 1, j], L[i, j + 1]);
+            int x = 0, y = 0;
+            while (x < rn || y < rm) {
+                if (x < rn && y < rm && A[pre + x] == B[pre + y]) { res.Add(new DiffLine(' ', n, B[pre + y])); x++; y++; o = Next(o); n = Next(n); }
+                else if (x < rn && (y >= rm || L[x + 1, y] >= L[x, y + 1])) { res.Add(new DiffLine('-', o, A[pre + x])); x++; o = Next(o); }
+                else { res.Add(new DiffLine('+', n, B[pre + y])); y++; n = Next(n); }
+            }
+        } else {   // too big to compare line by line: all out, all in
+            for (int i = 0; i < rn; i++) { res.Add(new DiffLine('-', o, A[pre + i])); o = Next(o); }
+            for (int j = 0; j < rm; j++) { res.Add(new DiffLine('+', n, B[pre + j])); n = Next(n); }
+        }
+        for (int i = B.Length - suf; i < B.Length; i++) { res.Add(new DiffLine(' ', n, B[i])); n = Next(n); }
+        return res;
+    }
+
+    static int Next(int k) { return k > 0 ? k + 1 : 0; }
+
+    // Keeps `context` unchanged lines around each change; longer unchanged runs become a '~' row.
+    public static List<DiffLine> Trim(List<DiffLine> all, int context) {
+        var keep = new bool[all.Count];
+        for (int i = 0; i < all.Count; i++) {
+            if (all[i].Kind == ' ' || all[i].Kind == '~') continue;
+            for (int k = Math.Max(0, i - context); k <= Math.Min(all.Count - 1, i + context); k++) keep[k] = true;
+        }
+        var res = new List<DiffLine>();
+        bool skipped = false;
+        for (int i = 0; i < all.Count; i++) {
+            if (keep[i] || all[i].Kind == '~') {
+                if (skipped && res.Count > 0 && res[res.Count - 1].Kind != '~') res.Add(new DiffLine('~', 0, ""));
+                skipped = false;
+                res.Add(all[i]);
+            } else skipped = true;
+        }
+        return res;
+    }
+
+    static string ReadFile(string path) {
+        try {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path) || new FileInfo(path).Length > 5 * 1024 * 1024) return null;
+            return File.ReadAllText(path).Replace("\r\n", "\n");
+        } catch (Exception) { return null; }
+    }
+
+    // 1-based line where `snippet` starts in `text` (0 if it isn't there).
+    static int LineOf(string text, string snippet) {
+        if (text == null || string.IsNullOrEmpty(snippet)) return 0;
+        int at = text.IndexOf(snippet.Replace("\r\n", "\n"), StringComparison.Ordinal);
+        if (at < 0) return 0;
+        int line = 1;
+        for (int i = 0; i < at; i++) if (text[i] == '\n') line++;
+        return line;
+    }
+
+    // The change an editing tool is asking to make, or null when the tool doesn't edit files.
+    public static List<DiffLine> ForTool(string tool, Dictionary<string, object> input) {
+        if (input == null) return null;
+        string path = J.S(input, "file_path") ?? J.S(input, "notebook_path");
+        switch (tool) {
+            case "Edit": {
+                string oldS = J.S(input, "old_string") ?? "", newS = J.S(input, "new_string") ?? "";
+                int at = LineOf(ReadFile(path), oldS);
+                return Trim(Compare(oldS, newS, at, at), 4);
+            }
+            case "MultiEdit": {
+                var edits = J.L(input, "edits");
+                if (edits == null) return null;
+                string text = ReadFile(path);
+                var res = new List<DiffLine>();
+                foreach (object e in edits) {
+                    string oldS = J.S(e, "old_string") ?? "", newS = J.S(e, "new_string") ?? "";
+                    int at = LineOf(text, oldS);
+                    if (res.Count > 0) res.Add(new DiffLine('~', 0, ""));
+                    res.AddRange(Trim(Compare(oldS, newS, at, at), 4));
+                    if (text != null && at > 0) text = text.Replace(oldS.Replace("\r\n", "\n"), newS.Replace("\r\n", "\n"));
+                }
+                return res;
+            }
+            case "Write": {
+                string current = ReadFile(path);
+                return Trim(Compare(current ?? "", J.S(input, "content") ?? "", 1, 1), 3);
+            }
+            case "NotebookEdit": {
+                string src = J.S(input, "new_source") ?? "";
+                return J.S(input, "edit_mode") == "delete" ? null : Compare("", src, 0, 0);
+            }
+        }
+        return null;
+    }
+}
+
+// A diff drawn as rows: line number, +/- and the text, on red or green. Wraps long lines; folds after MaxRows.
+public class DiffView : Control {
+    static readonly Font Mono = new Font(ChatFonts.MonoFace, 9.5f);
+    static readonly Color AddBg = Color.FromArgb(28, 54, 36), DelBg = Color.FromArgb(64, 32, 32);
+    static readonly Color AddSign = Color.FromArgb(110, 200, 125), DelSign = Color.FromArgb(240, 120, 112);
+    const int MaxRows = 40, PadY = 6;
+    readonly List<DiffLine> lines;
+    readonly bool numbers;
+    readonly int added, removed;
+    bool expanded, hotMore;
+    float charW;
+    int rowH, gutter;
+    // laid out: one entry per visual row (a wrapped line takes several)
+    readonly List<KeyValuePair<DiffLine, string>> rows = new List<KeyValuePair<DiffLine, string>>();
+    readonly List<bool> firstOfLine = new List<bool>();
+    int shown;
+    Rectangle moreRect;
+
+    public DiffView(List<DiffLine> lines) {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.Selectable, false);
+        BackColor = ChatColors.Box;
+        this.lines = lines;
+        int maxNum = 0;
+        foreach (var l in lines) {
+            if (l.Kind == '+') added++;
+            if (l.Kind == '-') removed++;
+            if (l.Num > maxNum) maxNum = l.Num;
+        }
+        numbers = maxNum > 0;
+        charW = TextRenderer.MeasureText("MMMMMMMMMM", Mono, Size.Empty, TextFormatFlags.NoPadding).Width / 10f;
+        rowH = Mono.Height + 2;
+        gutter = numbers ? (int)Math.Ceiling(charW * Math.Max(2, maxNum.ToString().Length)) + 12 : 4;
+    }
+
+    public int Added { get { return added; } }
+    public int Removed { get { return removed; } }
+    public event EventHandler Expanded;
+
+    public int Measure(int width) {
+        rows.Clear(); firstOfLine.Clear();
+        int textX = gutter + 18;
+        int perRow = Math.Max(10, (int)((width - textX - 10) / charW));
+        foreach (var l in lines) {
+            if (l.Kind == '~') { rows.Add(new KeyValuePair<DiffLine, string>(l, "")); firstOfLine.Add(true); continue; }
+            string t = l.Text.Replace("\t", "    ");
+            if (t.Length == 0) { rows.Add(new KeyValuePair<DiffLine, string>(l, "")); firstOfLine.Add(true); continue; }
+            for (int i = 0; i < t.Length; i += perRow) {
+                rows.Add(new KeyValuePair<DiffLine, string>(l, t.Substring(i, Math.Min(perRow, t.Length - i))));
+                firstOfLine.Add(i == 0);
+            }
+        }
+        shown = expanded || rows.Count <= MaxRows + 4 ? rows.Count : MaxRows;
+        int h = PadY * 2 + Math.Max(1, shown) * rowH;
+        if (shown < rows.Count) h += rowH + 4;
+        return h;
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics;
+        g.Clear(ChatColors.Box);
+        var box = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+        using (var path = ChatDraw.Round(box, 8)) {
+            using (var b = new SolidBrush(ChatColors.CodeBg)) { g.SmoothingMode = SmoothingMode.AntiAlias; g.FillPath(b, path); }
+            var clip = g.Clip;
+            g.SetClip(path);
+            int textX = gutter + 18;
+            var flags = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+            if (lines.Count == 0)
+                TextRenderer.DrawText(g, "No changes", Mono, new Point(textX, PadY + 1), ChatColors.Faint, flags);
+            for (int i = 0; i < shown; i++) {
+                var row = rows[i];
+                int y = PadY + i * rowH;
+                char k = row.Key.Kind;
+                if (k == '~') {
+                    TextRenderer.DrawText(g, "⋯", Mono, new Point(textX, y + 1), ChatColors.Faint, flags);
+                    continue;
+                }
+                if (k != ' ') using (var b = new SolidBrush(k == '+' ? AddBg : DelBg)) g.FillRectangle(b, 1, y, Width - 2, rowH);
+                if (firstOfLine[i]) {
+                    if (numbers && row.Key.Num > 0)
+                        TextRenderer.DrawText(g, row.Key.Num.ToString(), Mono, new Rectangle(0, y + 1, gutter - 6, rowH), ChatColors.Faint,
+                            flags | TextFormatFlags.Right);
+                    if (k != ' ') TextRenderer.DrawText(g, k == '+' ? "+" : "−", Mono, new Point(gutter + 4, y + 1), k == '+' ? AddSign : DelSign, flags);
+                }
+                TextRenderer.DrawText(g, row.Value, Mono, new Point(textX, y + 1), k == ' ' ? ChatColors.Muted : ChatColors.CodeText, flags);
+            }
+            if (shown < rows.Count) {
+                int y = PadY + shown * rowH + 2;
+                int total = 0;
+                foreach (var l in lines) if (l.Kind != '~') total++;
+                string label = "Show all " + total + " lines";
+                Size sz = TextRenderer.MeasureText(label, ChatFonts.Small);
+                moreRect = new Rectangle(textX - 6, y, sz.Width + 12, rowH);
+                if (hotMore) ChatDraw.Box(g, moreRect, 5, ChatColors.Hover, Color.Empty);
+                TextRenderer.DrawText(g, label, ChatFonts.Small, moreRect, hotMore ? ChatColors.Text : ChatColors.Link,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            } else moreRect = Rectangle.Empty;
+            g.Clip = clip;
+            using (var p = new Pen(ChatColors.BoxBorder)) g.DrawPath(p, path);
+        }
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e) {
+        base.OnMouseMove(e);
+        bool h = moreRect.Contains(e.Location);
+        if (h != hotMore) { hotMore = h; Cursor = h ? Cursors.Hand : Cursors.Default; Invalidate(); }
+    }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hotMore = false; Invalidate(); }
+    protected override void OnMouseUp(MouseEventArgs e) {
+        base.OnMouseUp(e);
+        if (e.Button != MouseButtons.Left || !moreRect.Contains(e.Location)) return;
+        expanded = true; hotMore = false; Cursor = Cursors.Default;
+        if (Expanded != null) Expanded(this, EventArgs.Empty);
+    }
+}
+
 // A request from claude that waits on the user: a permission card or a question.
 public abstract class RequestBlock : ChatBlock {
     public string RequestId { get; protected set; }
@@ -2326,16 +2563,18 @@ public class PermissionBlock : RequestBlock {
     public event EventHandler<PermissionEventArgs> Decided;
     readonly string title, action;
     readonly ChatText detail;
+    readonly DiffView diff;    // for tools that edit a file, in place of detail
+    readonly string diffPath;
     readonly List<ChatButton> buttons = new List<ChatButton>();
     string outcome;
-    const int Pad = 16;
+    const int Pad = 16, PathH = 22;
 
     public PermissionBlock(string requestId, string tool, string display, Dictionary<string, object> input, List<object> suggestions, string description) {
         RequestId = requestId; Tool = tool ?? "tool"; Input = input; Suggestions = suggestions;
         TopGap = 16;
         switch (Tool) {
             case "Bash": case "PowerShell": action = "run a command"; break;
-            case "Write": action = "create " + FileName(); break;
+            case "Write": action = (File.Exists(J.S(input, "file_path") ?? "") ? "overwrite " : "create ") + FileName(); break;
             case "Edit": case "MultiEdit": case "NotebookEdit": action = "edit " + FileName(); break;
             case "WebFetch": action = "open a page"; break;
             default: action = "use " + ToolText.Pretty(display ?? Tool); break;
@@ -2343,9 +2582,19 @@ public class PermissionBlock : RequestBlock {
         title = Tool == "ExitPlanMode" ? "Claude's plan is ready. Start on it?" :
                 "Allow Claude to " + (action == "run a command" ? "run this command" : action == "open a page" ? "open this page" : action) + "?";
         detail = NewText(ChatColors.Box);
-        string d = ToolText.Detail(Tool, input, 14);
-        if (d.Length == 0) d = description ?? "";
-        detail.SetContent(Md.CodeRtf(d), null);
+        List<DiffLine> lines = null;
+        try { lines = LineDiff.ForTool(Tool, input); } catch (Exception) { }
+        if (lines != null) {
+            diff = new DiffView(lines);
+            diff.Expanded += (s, e) => Changed();
+            Controls.Add(diff);
+            diffPath = J.S(input, "file_path") ?? J.S(input, "notebook_path") ?? "";
+            detail.Visible = false;
+        } else {
+            string d = ToolText.Detail(Tool, input, 14);
+            if (d.Length == 0) d = description ?? "";
+            detail.SetContent(Md.CodeRtf(d), null);
+        }
         AddButton(Tool == "ExitPlanMode" ? "Start" : "Allow", "allow", true);
         if (suggestions != null && suggestions.Count > 0) AddButton(AlwaysLabel(), "always", false);
         AddButton(Tool == "ExitPlanMode" ? "Keep planning" : "Deny", "deny", false);
@@ -2387,6 +2636,7 @@ public class PermissionBlock : RequestBlock {
         foreach (var b in buttons) b.Dispose();
         buttons.Clear();
         detail.Visible = false;
+        if (diff != null) diff.Visible = false;
         Cursor = Cursors.Default;
         Invalidate();
         Changed();
@@ -2397,9 +2647,17 @@ public class PermissionBlock : RequestBlock {
     public override int Arrange(int width) {
         if (outcome != null) return 24;
         int y = Pad + 30;
-        detail.Location = new Point(Pad, y);
-        detail.Fit(width - 2 * Pad);
-        y += detail.Height + 14;
+        if (diff != null) {
+            y += PathH;
+            int h = diff.Measure(width - 2 * Pad);
+            diff.SetBounds(Pad, y, width - 2 * Pad, h);
+            diff.Invalidate();
+            y += h + 14;
+        } else {
+            detail.Location = new Point(Pad, y);
+            detail.Fit(width - 2 * Pad);
+            y += detail.Height + 14;
+        }
         int x = Pad;
         foreach (var b in buttons) { b.Location = new Point(x, y); x += b.Width + 8; }
         return y + 32 + Pad;
@@ -2416,6 +2674,18 @@ public class PermissionBlock : RequestBlock {
         ChatDraw.Box(g, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 12, ChatColors.Box, ChatColors.BoxBorderLit);
         TextRenderer.DrawText(g, title, ChatFonts.Bold, new Rectangle(Pad, Pad, Width - 2 * Pad, 24), ChatColors.Bright,
             TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+        if (diff != null) {   // the file, then "+3 -1"
+            var flags = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+            int y = Pad + 30;
+            int right = Width - Pad;
+            string del = diff.Removed > 0 ? "\u2212" + diff.Removed : "", add = diff.Added > 0 ? "+" + diff.Added : "";
+            Size ds = TextRenderer.MeasureText(g, del, ChatFonts.Small, Size.Empty, flags);
+            Size adds = TextRenderer.MeasureText(g, add, ChatFonts.Small, Size.Empty, flags);
+            TextRenderer.DrawText(g, del, ChatFonts.Small, new Point(right - ds.Width, y + 2), Color.FromArgb(240, 120, 112), flags);
+            TextRenderer.DrawText(g, add, ChatFonts.Small, new Point(right - ds.Width - (del.Length > 0 ? 8 : 0) - adds.Width, y + 2), Color.FromArgb(110, 200, 125), flags);
+            TextRenderer.DrawText(g, diffPath, ChatFonts.Small, new Rectangle(Pad, y + 2, Math.Max(10, right - ds.Width - adds.Width - 20 - Pad), 18),
+                ChatColors.Muted, flags | TextFormatFlags.PathEllipsis);
+        }
     }
 }
 
@@ -3051,6 +3321,18 @@ public class ChatView : UserControl {
     bool busy, stopping, interrupted, textThisTurn, followTail = true, reflowQueued, history;
     int pending;
     List<string> commands = new List<string>(DefaultCommands);
+    // replies to our control requests, by request id: (response, error)
+    readonly Dictionary<string, Action<Dictionary<string, object>, string>> replies = new Dictionary<string, Action<Dictionary<string, object>, string>>();
+    // the models claude offers (from "initialize"), shared by all chats: value, display name, description, resolved id, overflow
+    static List<string[]> knownModels;
+    static readonly string[][] FallbackModels = {
+        new[] { "default", "Default (recommended)", "", "", "" }, new[] { "opus", "Opus", "", "", "" },
+        new[] { "sonnet", "Sonnet", "", "", "" }, new[] { "haiku", "Haiku", "", "", "" }
+    };
+
+    // The model picked in this chat ("opus", "default", a full id...), or null for claude's own default.
+    // Kept when claude restarts, and passed on when the pane switches to the terminal.
+    public string ModelChoice { get; set; }
 
     public string SessionId { get; private set; }
     public string Model { get; private set; }
@@ -3100,6 +3382,10 @@ public class ChatView : UserControl {
         status = NewFooterLabel(ChatColors.Faint);
         status.AutoSize = false; status.AutoEllipsis = true;
         modelLabel = NewFooterLabel(ChatColors.Muted);
+        modelLabel.Cursor = Cursors.Hand;
+        modelLabel.MouseEnter += (s, e) => modelLabel.ForeColor = ChatColors.Bright;
+        modelLabel.MouseLeave += (s, e) => modelLabel.ForeColor = ChatColors.Muted;
+        modelLabel.Click += (s, e) => ShowModelMenu();
         modeLabel = NewFooterLabel(ChatColors.Muted);
         modeLabel.Cursor = Cursors.Hand;
         modeLabel.MouseEnter += (s, e) => modeLabel.ForeColor = ChatColors.Bright;
@@ -3252,10 +3538,14 @@ public class ChatView : UserControl {
     // ---- process
     void StartProcess(string extra) {
         stopping = false;
-        string args = BaseArgs + (mode != "default" ? " --permission-mode " + mode : "") + (string.IsNullOrEmpty(extra) ? "" : " " + extra);
+        string args = BaseArgs + (mode != "default" ? " --permission-mode " + mode : "") +
+                      (!string.IsNullOrEmpty(ModelChoice) && ModelChoice != "default" ? " --model " + ModelChoice : "") +
+                      (string.IsNullOrEmpty(extra) ? "" : " " + extra);
+        replies.Clear();
         try {
             claude.Start(args, dir);
             status.Text = "";
+            SendControl("initialize", null, OnInitialized);
         } catch (Exception ex) {
             AddNotice("Couldn't start Claude", ex.Message, true);
             status.Text = "Claude isn't running";
@@ -3270,10 +3560,53 @@ public class ChatView : UserControl {
         return claude.Running;
     }
 
-    void SendControl(string subtype, Dictionary<string, object> extra) {
+    void SendControl(string subtype, Dictionary<string, object> extra) { SendControl(subtype, extra, null); }
+
+    // reply, if given, gets the response (or an error message) once claude answers.
+    void SendControl(string subtype, Dictionary<string, object> extra, Action<Dictionary<string, object>, string> reply) {
         var req = J.Obj("subtype", subtype);
         if (extra != null) foreach (var kv in extra) req[kv.Key] = kv.Value;
-        claude.Send(J.Write(J.Obj("type", "control_request", "request_id", "req_" + Guid.NewGuid().ToString("N"), "request", req)));
+        string id = "req_" + Guid.NewGuid().ToString("N");
+        if (reply != null) replies[id] = reply;
+        if (!claude.Send(J.Write(J.Obj("type", "control_request", "request_id", id, "request", req)))) {
+            replies.Remove(id);
+            if (reply != null) reply(null, "Claude isn't running");
+        }
+    }
+
+    void HandleControlResponse(Dictionary<string, object> m) {
+        var r = J.D(m, "response");
+        string id = J.S(r, "request_id");
+        Action<Dictionary<string, object>, string> reply;
+        if (id == null || !replies.TryGetValue(id, out reply)) return;
+        replies.Remove(id);
+        if (J.S(r, "subtype") == "error") reply(null, J.S(r, "error") ?? "Claude couldn't do that");
+        else reply(J.D(r, "response") ?? new Dictionary<string, object>(), null);
+    }
+
+    // claude's answer to "initialize": the models to offer, and the commands for the / list before the first message.
+    void OnInitialized(Dictionary<string, object> r, string error) {
+        if (error != null || r == null) return;
+        var models = J.L(r, "models");
+        if (models != null && models.Count > 0) {
+            var list = new List<string[]>();
+            foreach (object o in models) {
+                string v = J.S(o, "value");
+                if (string.IsNullOrEmpty(v)) continue;
+                list.Add(new[] { v, J.S(o, "displayName") ?? v, J.S(o, "description") ?? "", J.S(o, "resolvedModel") ?? "", J.B(o, "overflow") ? "1" : "" });
+            }
+            if (list.Count > 0) knownModels = list;
+        }
+        var cmds = J.L(r, "commands");
+        if (cmds != null && cmds.Count > 0) {
+            var names = new List<string>();
+            foreach (object c in cmds) { string n = J.S(c, "name") ?? (c as string); if (!string.IsNullOrEmpty(n)) names.Add(n.TrimStart('/')); }
+            if (names.Count > 0) commands = names;
+        }
+        if (Model == null) {   // show what will answer, before the first reply says so
+            string cur = ModelChoice ?? "default";
+            foreach (var mm in knownModels ?? new List<string[]>()) if (mm[0] == cur && mm[3].Length > 0) { Model = mm[3]; UpdateFooter(); break; }
+        }
     }
 
     void OnExited() {
@@ -3299,6 +3632,7 @@ public class ChatView : UserControl {
             case "user": HandleUser(J.D(m, "message")); break;
             case "result": HandleResult(m); break;
             case "control_request": HandleControl(m); break;
+            case "control_response": HandleControlResponse(m); break;
             case "control_cancel_request": {
                 string id = J.S(m, "request_id");
                 foreach (var b in blocks) { var p = b as RequestBlock; if (p != null && p.RequestId == id) p.Cancel(); }
@@ -3657,7 +3991,7 @@ public class ChatView : UserControl {
     }
 
     void UpdateFooter() {
-        modelLabel.Text = Model == null ? "" : PrettyModel(Model);
+        modelLabel.Text = (Model == null ? "Model" : PrettyModel(Model)) + "  \u25BE";
         string label = mode;
         foreach (var m in Modes) if (m[0] == mode) label = m[1];
         modeLabel.Text = label + "  \u25BE";
@@ -3678,6 +4012,50 @@ public class ChatView : UserControl {
         }
         menu.Closed += (s, e) => BeginInvoke(new Action(menu.Dispose));
         menu.Show(modeLabel, new Point(0, 0), ToolStripDropDownDirection.AboveRight);
+    }
+
+    // The models menu: the main ones, then older ones under "More models"; each with its description.
+    void ShowModelMenu() {
+        var list = knownModels ?? new List<string[]>(FallbackModels);
+        string cur = ModelChoice;
+        if (cur == null) {   // not picked here: the entry that resolves to the running model, else the default
+            cur = "default";
+            if (Model != null) foreach (var m in list) if (m[3].Length > 0 && Model.StartsWith(m[3])) { cur = m[0]; break; }
+        }
+        var menu = new ContextMenuStrip();
+        menu.ShowImageMargin = false;
+        var more = new ToolStripMenuItem("More models");
+        more.ForeColor = ChatColors.Text;
+        ((ToolStripDropDownMenu)more.DropDown).ShowImageMargin = false;
+        foreach (var m in list) {
+            var item = new ToolStripMenuItem(m[1]);
+            item.ForeColor = ChatColors.Text;
+            if (m[2].Length > 0) item.ShortcutKeyDisplayString = m[2];
+            item.Checked = m[0] == cur;
+            if (item.Checked) item.Font = ChatFonts.Bold;
+            string value = m[0], resolved = m[3];
+            item.Click += (s, e) => SetModel(value, resolved);
+            if (m[4].Length > 0) more.DropDownItems.Add(item); else menu.Items.Add(item);
+        }
+        if (more.DropDownItems.Count > 0) { menu.Items.Add(new ToolStripSeparator()); menu.Items.Add(more); }
+        menu.Closed += (s, e) => BeginInvoke(new Action(menu.Dispose));
+        menu.Show(modelLabel, new Point(0, 0), ToolStripDropDownDirection.AboveRight);
+    }
+
+    void SetModel(string value, string resolved) {
+        ModelChoice = value;
+        if (claude.Running) {
+            SendControl("set_model", J.Obj("model", value), (r, error) => {
+                if (error != null) { AddNotice("Couldn't switch the model", error, true); return; }
+                string now = J.S(r, "model");
+                Model = string.IsNullOrEmpty(now) ? (string.IsNullOrEmpty(resolved) ? value : resolved) : now;
+                UpdateFooter();
+            });
+        } else {
+            Model = string.IsNullOrEmpty(resolved) ? value : resolved;   // used when claude next starts
+            UpdateFooter();
+        }
+        input.Focus();
     }
 
     void SetMode(string id) {
@@ -4178,9 +4556,11 @@ function Draw-ProjectItem($e, $items) {
 $script:HasWT = [bool](Get-Command wt.exe -ErrorAction SilentlyContinue)
 
 # $resumeId continues that conversation (a pane switched over from the chat view, or reopened); $newId starts a new
-# one under that id, so the pane knows which transcript is its own; -NoRun leaves out /run.
-function Get-ClaudeCmd($proj, $resumeId, [switch]$NoRun, $newId) {
+# one under that id, so the pane knows which transcript is its own; -NoRun leaves out /run; $model (picked in the
+# chat view) carries over when a pane switches to the terminal.
+function Get-ClaudeCmd($proj, $resumeId, [switch]$NoRun, $newId, $model) {
     $cmd = 'claude'
+    if ($model -and $model -ne 'default' -and $model -match '^[A-Za-z0-9._\[\]-]+$') { $cmd += " --model $model" }
     if ($resumeId) { $cmd += " --resume $resumeId" }
     elseif ($newId) { $cmd += " --session-id $newId" }
     elseif ($chkContinue.Checked) { $cmd += ' --continue' }
@@ -4298,12 +4678,12 @@ function Set-ConsoleTheme {
 }
 Set-ConsoleTheme
 
-function Start-Console($proj, $resumeId, [switch]$NoRun) {
+function Start-Console($proj, $resumeId, [switch]$NoRun, $model) {
     $newId = $null
     if (-not $resumeId -and $chkContinue.Checked) { $s = Find-LatestSession $proj.Path; if ($s) { $resumeId = $s.Id } }
     if (-not $resumeId) { $newId = [guid]::NewGuid().ToString() }
     try {
-        $p = [ConsoleDock]::StartConsole("cmd.exe /k $(Get-ClaudeCmd $proj $resumeId -NoRun:$NoRun -newId $newId)", $proj.Path, $ConsoleTitle)
+        $p = [ConsoleDock]::StartConsole("cmd.exe /k $(Get-ClaudeCmd $proj $resumeId -NoRun:$NoRun -newId $newId -model $model)", $proj.Path, $ConsoleTitle)
     } catch {
         [System.Windows.Forms.MessageBox]::Show("Could not start a console for $($proj.Name).`n`n$_", 'Agent Tabs', 'OK', 'Error') | Out-Null
         return $null
@@ -4422,8 +4802,9 @@ function Switch-PaneMode($pane) {
     if (-not $pane -or $pane.Closing) { return }
     if ($pane.Mode -eq 'chat') {
         $id = if ($pane.Chat.SessionId) { $pane.Chat.SessionId } else { $pane.ResumeId }
+        $model = $pane.Chat.ModelChoice
         $pane.Chat.StopAndWait(3000)
-        $c = Start-Console $pane.Project $id -NoRun
+        $c = Start-Console $pane.Project $id -NoRun -model $model
         if (-not $c) { return }   # the chat stays, stopped; sending a message starts it again
         $pane.View.Controls.Remove($pane.Chat)
         $pane.Chat.Dispose()
