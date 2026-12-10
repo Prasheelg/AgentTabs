@@ -91,8 +91,11 @@ from (one or several, as the question allows) and a box for your own answer; **S
 
 The button at the left of each pane's header switches that pane between the chat and the terminal, keeping the
 conversation: the terminal resumes the same conversation, and the chat shows it again. Use the terminal for what
-the chat doesn't do, such as Claude Code's menus (`/config`, `/resume`) and Remote Control. With **Remote Control**
-on, new sessions open in the terminal so the Claude app can reach them.
+the chat doesn't do, such as Claude Code's menus (`/config`, `/resume`).
+
+With **Remote Control** on (the default), every session, chat or terminal, can be reached from the Claude app under
+the project's name. In a chat, **● Remote** under the message box shows the connection (green once connected); click
+it to open the session in the browser, copy its link, or turn Remote Control off or on for that chat.
 
 The chat runs `claude -p` in streaming JSON mode, which skips Claude Code's "Do you trust this folder?" check.
 Only open folders you trust as chats.
@@ -113,7 +116,7 @@ Options in the Settings view:
 | Start with Windows | Opens the launcher when you sign in to Windows (a per-user entry under `HKCU\...\CurrentVersion\Run`). With Reopen tabs and Remote Control also on, your last tabs come back as Remote Control sessions you can reach from the Claude app |
 | Reopen tabs | Restores the tabs and split layout you had open when you last closed the launcher, each pane continuing the conversation it had |
 | Resume last chat | Starts each new session in the project's most recent conversation (like `claude --continue`) |
-| Remote Control | Starts each session with `claude --remote-control <project>`. Sessions then open in the terminal |
+| Remote Control | On by default. Starts each session with Remote Control on, named after the project (`claude --remote-control <project>` in the terminal), so you can reach it from the Claude app |
 | Run on open | Sends `/run` as each session's first prompt, so Claude starts the project's app when it opens (also applies to tabs reopened at startup) |
 | External terminal | Opens projects in Windows Terminal instead of inside the launcher |
 | Glass window | Makes the window slightly see-through |

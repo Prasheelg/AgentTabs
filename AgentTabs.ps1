@@ -3665,7 +3665,7 @@ public class ChatView : UserControl {
     readonly ComposerBox composer;
     readonly ComposerInput input;
     readonly AttachmentStrip attach;
-    readonly Label status, modelLabel, modeLabel;
+    readonly Label status, modelLabel, modeLabel, remoteLabel;
     readonly SendButton send;
     readonly ListBox slash;
     readonly System.Windows.Forms.Timer liveTimer;
@@ -3704,6 +3704,15 @@ public class ChatView : UserControl {
     // ! commands: the one running, and those finished since the last message (sent along with the next one)
     BashBlock shellRun, lastShell;
     readonly List<string> shellContext = new List<string>();
+    // Remote Control: on for this chat (from the setting, or the footer menu); the session's link and connection state
+    bool remoteOn;
+    string remoteUrl, remoteState;
+
+    // The name to give this chat's Remote Control session; setting it turns Remote Control on once claude starts
+    // (and again whenever claude restarts, unless it's turned off from the footer). Null: off.
+    string remoteName;
+    public string RemoteName { get { return remoteName; } set { remoteName = value; remoteOn = value != null; } }
+
     // the list above the box shows / commands, or files for an @ mention starting at fileStart
     bool fileMode;
     int fileStart;
@@ -3765,6 +3774,11 @@ public class ChatView : UserControl {
         modeLabel.MouseEnter += (s, e) => modeLabel.ForeColor = ChatColors.Bright;
         modeLabel.MouseLeave += (s, e) => modeLabel.ForeColor = ChatColors.Muted;
         modeLabel.Click += (s, e) => ShowModeMenu();
+        remoteLabel = NewFooterLabel(ChatColors.Muted);
+        remoteLabel.Cursor = Cursors.Hand;
+        remoteLabel.Visible = false;
+        remoteLabel.Click += (s, e) => ShowRemoteMenu();
+        bottom.Controls.Add(remoteLabel);
         bottom.Controls.Add(composer);
         bottom.Controls.Add(status);
         bottom.Controls.Add(modelLabel);
@@ -3964,6 +3978,7 @@ public class ChatView : UserControl {
 
     // claude's answer to "initialize": the models to offer, and the commands for the / list before the first message.
     void OnInitialized(Dictionary<string, object> r, string error) {
+        if (remoteOn) EnableRemote();
         if (error != null || r == null) return;
         var models = J.L(r, "models");
         if (models != null && models.Count > 0) {
@@ -4007,7 +4022,15 @@ public class ChatView : UserControl {
             case "system": HandleSystem(m); break;
             case "stream_event": HandleStream(J.D(m, "event")); break;
             case "assistant": HandleAssistant(J.D(m, "message")); break;
-            case "user": HandleUser(J.D(m, "message")); break;
+            case "user":
+                if (!history && remoteOn && !J.B(m, "isSynthetic") && !J.B(m, "isMeta") && HasText(J.D(m, "message"))) {
+                    pending++;   // typed in the Claude app: Claude is answering it
+                    SetBusy(true);
+                    remoteTurn = true;
+                }
+                HandleUser(J.D(m, "message"));
+                remoteTurn = false;
+                break;
             case "result": HandleResult(m); break;
             case "control_request": HandleControl(m); break;
             case "control_response": HandleControlResponse(m); break;
@@ -4036,6 +4059,9 @@ public class ChatView : UserControl {
         } else if (sub == "compact_boundary") {
             AddBlock(new LineBlock("Conversation compacted"));
             lastTools = null;
+        } else if (sub == "bridge_state" && remoteOn) {   // Remote Control's connection: ready, connected, ...
+            string st = J.S(m, "state");
+            if (!string.IsNullOrEmpty(st)) { remoteState = st; UpdateFooter(); }
         }
     }
 
@@ -4092,9 +4118,19 @@ public class ChatView : UserControl {
         }
     }
 
+    bool remoteTurn;
+
+    static bool HasText(Dictionary<string, object> msg) {
+        object c = J.Get(msg, "content");
+        if (c is string) return ((string)c).Trim().Length > 0;
+        var list = c as List<object>;
+        if (list != null) foreach (object o in list) if (J.S(o, "type") == "text") return true;
+        return false;
+    }
+
     void HandleUser(Dictionary<string, object> msg) {
         object c = J.Get(msg, "content");
-        if (c is string) { if (history) AddUserText((string)c); return; }
+        if (c is string) { if (history || remoteTurn) AddUserText((string)c); return; }
         var list = c as List<object>;
         if (list == null) return;
         List<ChatImage> images = null;
@@ -4116,7 +4152,7 @@ public class ChatView : UserControl {
                     x.Value.Result = ToolText.ResultText(J.Get(o, "content"));
                     if (!x.Key.IsDisposed) x.Key.Refresh2();
                 }
-            } else if (t == "text" && history) {
+            } else if (t == "text" && (history || remoteTurn)) {
                 if (AddUserText(J.S(o, "text"), images)) images = null;
             }
         }
@@ -4363,7 +4399,9 @@ public class ChatView : UserControl {
         int fy = composer.Bottom + 7;
         modeLabel.Location = new Point(x + cw - modeLabel.Width - 8, fy);
         modelLabel.Location = new Point(modeLabel.Left - modelLabel.Width - 12, fy);
-        status.SetBounds(x + 8, fy, Math.Max(10, modelLabel.Left - x - 20), modeLabel.Height);
+        int left = modelLabel.Left;
+        if (remoteLabel.Visible) { remoteLabel.Location = new Point(modelLabel.Left - remoteLabel.Width - 12, fy); left = remoteLabel.Left; }
+        status.SetBounds(x + 8, fy, Math.Max(10, left - x - 20), modeLabel.Height);
         int bh = fy + modeLabel.Height + 10;
         if (bottom.Height != bh) bottom.Height = bh;
         PlaceSlash();
@@ -4394,6 +4432,12 @@ public class ChatView : UserControl {
     }
 
     void UpdateFooter() {
+        remoteLabel.Visible = remoteOn || RemoteName != null;
+        if (remoteLabel.Visible) {
+            string st = remoteOn ? (remoteState ?? "starting") : "off";
+            remoteLabel.Text = "\u25CF Remote" + (st == "connected" || st == "ready" ? "" : st == "off" ? " off" : st == "failed" ? " failed" : "\u2026");
+            remoteLabel.ForeColor = st == "connected" ? Color.FromArgb(110, 200, 125) : st == "failed" || st == "disconnected" ? ChatColors.Danger : ChatColors.Muted;
+        }
         modelLabel.Text = (Model == null ? "Model" : PrettyModel(Model)) + "  \u25BE";
         string label = mode;
         foreach (var m in Modes) if (m[0] == mode) label = m[1];
@@ -4443,6 +4487,56 @@ public class ChatView : UserControl {
         if (more.DropDownItems.Count > 0) { menu.Items.Add(new ToolStripSeparator()); menu.Items.Add(more); }
         menu.Closed += (s, e) => BeginInvoke(new Action(menu.Dispose));
         menu.Show(modelLabel, new Point(0, 0), ToolStripDropDownDirection.AboveRight);
+    }
+
+    // ---- Remote Control
+    void EnableRemote() {
+        remoteOn = true;
+        if (remoteName == null) remoteName = "";
+        remoteState = "starting";
+        UpdateFooter();
+        if (!claude.Running) return;   // on when claude next starts
+        var req = J.Obj("enabled", true);
+        if (remoteName.Length > 0) req["name"] = remoteName;
+        SendControl("remote_control", req, (r, error) => {
+            if (!remoteOn) return;
+            if (error != null) {
+                remoteState = "failed";
+                AddNotice("Remote Control didn't start", error, true);
+            } else {
+                remoteUrl = J.S(r, "session_url");
+                if (remoteState == "starting") remoteState = "ready";
+            }
+            UpdateFooter();
+        });
+    }
+
+    void DisableRemote() {
+        remoteOn = false;
+        remoteState = null; remoteUrl = null;
+        if (claude.Running) SendControl("remote_control", J.Obj("enabled", false));
+        UpdateFooter();
+    }
+
+    void ShowRemoteMenu() {
+        var menu = new ContextMenuStrip();
+        menu.ShowImageMargin = false;
+        Action<string, bool, Action> add = (text, enabled, act) => {
+            var item = new ToolStripMenuItem(text);
+            item.ForeColor = ChatColors.Text;
+            item.Enabled = enabled;
+            item.Click += (s, e) => act();
+            menu.Items.Add(item);
+        };
+        if (remoteOn) {
+            string url = remoteUrl;
+            add("Open in the browser", url != null, () => { try { Process.Start(url); } catch (Exception) { } });
+            add("Copy link", url != null, () => { try { Clipboard.SetText(url); } catch (Exception) { } });
+            menu.Items.Add(new ToolStripSeparator());
+            add("Turn off Remote Control", true, DisableRemote);
+        } else add("Turn on Remote Control", true, EnableRemote);
+        menu.Closed += (s, e) => BeginInvoke(new Action(menu.Dispose));
+        menu.Show(remoteLabel, new Point(0, 0), ToolStripDropDownDirection.AboveRight);
     }
 
     void SetModel(string value, string resolved) {
@@ -4760,7 +4854,7 @@ $MaxPanes   = 8                  # per tab
 
 # ---------------------------------------------------------------- config
 function Load-Config {
-    $cfg = @{ roots = @(); projects = @(); hidden = @(); recent = @(); continue = $false; external = $false; remote = $false; glass = $false; autorun = $false
+    $cfg = @{ roots = @(); projects = @(); hidden = @(); recent = @(); continue = $false; external = $false; remote = $true; glass = $false; autorun = $false
               chat = $true; reopen = $true; window = $null; session = $null; sidebar = $null }
     if (Test-Path -LiteralPath $ConfigPath) {
         try {
@@ -5094,14 +5188,13 @@ function Get-ClaudeCmd($proj, $resumeId, [switch]$NoRun, $newId, $model) {
     if ($resumeId) { $cmd += " --resume $resumeId" }
     elseif ($newId) { $cmd += " --session-id $newId" }
     elseif ($chkContinue.Checked) { $cmd += ' --continue' }
-    if ($chkRemote.Checked) {
-        # name the Remote Control session after the project; plain characters only, so no quoting is needed
-        $name = ($proj.Name -replace '[^A-Za-z0-9._-]+', '-').Trim('-')
-        $cmd += " --remote-control $name"
-    }
+    if ($chkRemote.Checked) { $cmd += " --remote-control $(Get-RemoteName $proj)" }
     if ($chkRun.Checked -and -not $NoRun) { $cmd += ' /run' }   # first prompt: Claude's /run skill starts the project's app
     return $cmd
 }
+
+# The Remote Control session's name: the project's, in plain characters only, so no quoting is needed.
+function Get-RemoteName($proj) { return ($proj.Name -replace '[^A-Za-z0-9._-]+', '-').Trim('-') }
 
 # Avoid a trailing backslash escaping the closing quote (e.g. "C:\")
 function Get-QuotableDir($path) {
@@ -5290,12 +5383,12 @@ function Find-SessionFile($path, $id) {
     return $null
 }
 
-# Starts a session for a new pane: a chat or a console, as $mode says. By default it's a chat when Chat view is on,
-# except with Remote Control on: only a console session can be reached from the Claude app.
+# Starts a session for a new pane: a chat or a console, as $mode says. By default it's a chat when Chat view is on.
+# Either kind gets Remote Control when that setting is on.
 # $session (a pane reopened from last time) continues that conversation, if its transcript is still there.
 function Start-Session($proj, $mode, $session) {
     if ($session -and -not (Find-SessionFile $proj.Path $session)) { $session = $null }
-    if (-not $mode) { $mode = if ($chkChat.Checked -and -not $chkRemote.Checked) { 'chat' } else { 'console' } }
+    if (-not $mode) { $mode = if ($chkChat.Checked) { 'chat' } else { 'console' } }
     if ($mode -ne 'chat') { return (Start-Console $proj $session) }
     Note-Recent $proj
     $resume = $session
@@ -5312,6 +5405,7 @@ function Start-PaneChat($pane, $resumeId, [switch]$FirstStart) {
     $pane.View.Controls.Add($chat)
     $pane.Chat = $chat
     $pane.ResumeId = $resumeId
+    if ($chkRemote.Checked) { $chat.RemoteName = Get-RemoteName $pane.Project }   # turned on once claude starts
     if ($resumeId) {
         $file = Find-SessionFile $pane.Project.Path $resumeId
         if ($file) { $chat.LoadHistory($file) }
@@ -6616,9 +6710,9 @@ $projBtns.Controls.AddRange(@($btnRoots2, $btnAdd2))
 
 $settingRows = @(
     (New-SettingGroup 'Sessions'),
-    (New-SettingRow $chkChat 'Open sessions as a chat, like the Claude app, instead of the terminal. The chat/terminal button in each pane''s header switches that pane, keeping the conversation. With Remote Control on, sessions open in the terminal.'),
+    (New-SettingRow $chkChat 'Open sessions as a chat, like the Claude app, instead of the terminal. The chat/terminal button in each pane''s header switches that pane, keeping the conversation.'),
     (New-SettingRow $chkContinue 'Continue the most recent conversation in each project (claude --continue).'),
-    (New-SettingRow $chkRemote 'Start every session with Remote Control on (claude --remote-control <project>), so you can reach it from the Claude app. Sessions then open in the terminal, since chat panes can''t use it.'),
+    (New-SettingRow $chkRemote 'Start every session with Remote Control on, named after the project, so you can reach it from the Claude app. In a chat, the Remote item under the message box shows the connection and turns it off for that chat.'),
     (New-SettingRow $chkRun "Send /run as each session's first prompt, so Claude starts the project's app as it opens."),
     (New-SettingRow $chkExternal 'Open projects in Windows Terminal instead of inside the launcher.'),
     (New-SettingGroup 'Window'),
